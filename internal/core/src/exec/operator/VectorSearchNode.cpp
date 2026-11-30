@@ -85,9 +85,60 @@ PhyVectorSearchNode::AddInput(RowVectorPtr& input) {
     input_ = std::move(input);
 }
 
+void
+PhyVectorSearchNode::PrefetchAsync(const milvus::PrefetchExecutor& pool) {
+    if (active_count_ == 0 ||
+        !segment_->MayBenefitFromPrefetch(search_info_.field_id_, true)) {
+        return;
+    }
+    auto self =
+        std::static_pointer_cast<PhyVectorSearchNode>(shared_from_this());
+    auto trace_id =
+        milvus::tracer::GetTraceIDAsHexStr(&search_info_.trace_ctx_);
+    if (trace_id.empty()) {
+        trace_id =
+            milvus::tracer::GetRequestTraceID(query_context_->get_op_context());
+    }
+    auto submitted = milvus::monitor::QueryStageClock::now();
+    prefetch_task_.Start(
+        pool,
+        [self, submitted, trace_id = std::move(trace_id)](
+            const auto& cancellation) {
+            milvus::tracer::ScopedRequestTraceID trace_scope(trace_id);
+            milvus::monitor::ObserveQueryStage(
+                milvus::monitor::QueryStage::VectorPrefetchQueue,
+                milvus::monitor::QueryStageClock::now() - submitted);
+            milvus::monitor::QueryStageTimer run(
+                milvus::monitor::QueryStage::VectorPrefetchRun);
+            ScopedPrefetchOpContext ctx(self->query_context_->get_op_context(),
+                                        cancellation);
+            milvus::tracer::ScopedOpContextTraceID op_trace(ctx.get(),
+                                                            trace_id);
+            self->segment_->prefetch_vector(ctx.get(),
+                                            self->search_info_.field_id_);
+        });
+}
+
+void
+PhyVectorSearchNode::WaitPrefetch() {
+    if (prefetch_task_.IsActive()) {
+        milvus::monitor::QueryStageTimer wait(
+            milvus::monitor::QueryStage::VectorPrefetchWait);
+        prefetch_task_.Wait();
+    }
+}
+
+void
+PhyVectorSearchNode::DrainPrefetch() {
+    if (prefetch_task_.IsActive()) {
+        milvus::monitor::QueryStageTimer wait(
+            milvus::monitor::QueryStage::VectorPrefetchWait);
+        prefetch_task_.CancelAndJoin();
+    }
+}
+
 RowVectorPtr
 PhyVectorSearchNode::GetOutput() {
-    WaitPrefetch();
 
     milvus::exec::checkCancellation(query_context_);
 
@@ -98,7 +149,10 @@ PhyVectorSearchNode::GetOutput() {
     tracer::AutoSpan span(
         "PhyVectorSearchNode::Execute", tracer::GetRootSpan(), true);
 
-    DeferLambda([&]() { is_finished_ = true; });
+    DeferLambda([&]() {
+        prefetch_task_.Cancel();
+        is_finished_ = true;
+    });
     if (input_ == nullptr) {
         return nullptr;
     }

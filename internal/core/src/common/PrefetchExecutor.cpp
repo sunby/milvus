@@ -17,6 +17,7 @@
 #include "common/PrefetchExecutor.h"
 
 #include <folly/ScopeGuard.h>
+#include "common/OpContext.h"
 
 namespace milvus {
 namespace {
@@ -35,13 +36,14 @@ struct PendingPrefetch {
 }  // namespace
 
 bool
-PrefetchExecutor::IsStopped() {
-    return worker_stop && worker_stop->isCancellationRequested();
+PrefetchExecutor::IsStopped(const OpContext* ctx) {
+    return (ctx && ctx->cancellation_token.isCancellationRequested()) ||
+           (worker_stop && worker_stop->isCancellationRequested());
 }
 
 folly::Future<folly::Unit>
 PrefetchExecutor::Submit(folly::Function<void()> work) const {
-    if (stop_.isCancellationRequested()) {
+    if (!pool_ || stop_.isCancellationRequested()) {
         return folly::makeFuture();
     }
     auto job = std::make_shared<PendingPrefetch>();

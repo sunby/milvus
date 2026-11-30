@@ -43,10 +43,11 @@ namespace exec {
 
 void
 PhyExistsFilterExpr::PrefetchJsonStatsPath(
+    OpContext* ctx,
     index::JsonKeyStats& stats,
     const std::string& pointer,
     index::JsonStatsPrefetchBatch* batch) const {
-    stats.PrefetchExistsColumns(op_ctx_, pointer, batch);
+    stats.PrefetchExistsColumns(ctx, pointer, batch);
 }
 
 void

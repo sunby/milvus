@@ -90,7 +90,8 @@ ExprSet::PrefetchAsync(const PrefetchExecutor& pool) {
 }
 
 void
-SegmentExpr::PrefetchJsonStats(index::JsonStatsPrefetchBatch* batch) {
+SegmentExpr::PrefetchJsonStats(OpContext* ctx,
+                               index::JsonStatsPrefetchBatch* batch) {
     if (active_count_ == 0 || has_offset_input_ ||
         segment_->type() != SegmentType::Sealed) {
         return;
@@ -107,13 +108,13 @@ SegmentExpr::PrefetchJsonStats(index::JsonStatsPrefetchBatch* batch) {
         }
         milvus::monitor::QueryStageTimer metadata(
             milvus::monitor::QueryStage::JsonStatsPrefetchMetadata);
-        auto stats = segment_->GetJsonStats(op_ctx_, field_id_);
+        auto stats = segment_->GetJsonStats(ctx, field_id_);
         metadata.End();
-        if (stats && !PrefetchExecutor::IsStopped()) {
+        if (stats && !ctx->cancellation_token.isCancellationRequested()) {
             milvus::monitor::QueryStageTimer columns(
                 milvus::monitor::QueryStage::JsonStatsPrefetchColumns);
             PrefetchJsonStatsPath(
-                *stats, index::JsonPointer(nested_path_), batch);
+                ctx, *stats, index::JsonPointer(nested_path_), batch);
         }
     } catch (const std::exception& e) {
         // This is speculative: a preceding predicate may short-circuit.
@@ -125,28 +126,26 @@ SegmentExpr::PrefetchJsonStats(index::JsonStatsPrefetchBatch* batch) {
 }
 
 void
-SegmentExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+SegmentExpr::PrefetchJsonStatsPath(OpContext* ctx,
+                                   index::JsonKeyStats& stats,
                                    const std::string& pointer,
                                    index::JsonStatsPrefetchBatch* batch) const {
     using index::JSONType;
     switch (is_json_contains_ ? DataType::ARRAY : value_type_) {
         case DataType::BOOL:
-            stats.PrefetchTypedColumns(
-                op_ctx_, pointer, {JSONType::BOOL}, batch);
+            stats.PrefetchTypedColumns(ctx, pointer, {JSONType::BOOL}, batch);
             break;
         case DataType::INT64:
         case DataType::DOUBLE:
             stats.PrefetchTypedColumns(
-                op_ctx_, pointer, {JSONType::INT64, JSONType::DOUBLE}, batch);
+                ctx, pointer, {JSONType::INT64, JSONType::DOUBLE}, batch);
             break;
         case DataType::VARCHAR:
         case DataType::STRING:
-            stats.PrefetchTypedColumns(
-                op_ctx_, pointer, {JSONType::STRING}, batch);
+            stats.PrefetchTypedColumns(ctx, pointer, {JSONType::STRING}, batch);
             break;
         case DataType::ARRAY:
-            stats.PrefetchTypedColumns(
-                op_ctx_, pointer, {JSONType::ARRAY}, batch);
+            stats.PrefetchTypedColumns(ctx, pointer, {JSONType::ARRAY}, batch);
             break;
         default:
             break;

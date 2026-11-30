@@ -27,6 +27,8 @@
 
 namespace milvus {
 
+struct OpContext;
+
 // A driver can retract speculative work independently of foreground queries
 // and cache fills that other queries may already share.
 class PrefetchExecutor {
@@ -40,9 +42,14 @@ class PrefetchExecutor {
     folly::Future<folly::Unit>
     Submit(folly::Function<void()> work) const;
 
+    const folly::CancellationToken&
+    StopToken() const {
+        return stop_;
+    }
+
     // Applies only inside the synchronous prefetch worker, between reads.
     static bool
-    IsStopped();
+    IsStopped(const OpContext* ctx = nullptr);
 
  private:
     std::shared_ptr<folly::CPUThreadPoolExecutor> pool_;

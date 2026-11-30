@@ -197,8 +197,7 @@ namespace {
 
 bool
 PrefetchCanceled(OpContext* ctx) {
-    return PrefetchExecutor::IsStopped() ||
-           (ctx && ctx->cancellation_token.isCancellationRequested());
+    return PrefetchExecutor::IsStopped(ctx);
 }
 
 void
