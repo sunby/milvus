@@ -160,12 +160,28 @@ std::vector<
 ChunkTranslator::get_cells(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
-    const auto priority = ResolveLoadPriority(ctx, load_priority_);
-    std::vector<
-        std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<milvus::Chunk>>>
-        cells;
+    std::vector<std::pair<cachinglayer::cid_t, std::unique_ptr<Chunk>>> cells;
     cells.reserve(cids.size());
+    load_impl(ctx, cids, [&](auto cid, auto chunk) {
+        cells.emplace_back(cid, std::move(chunk));
+    });
+    return cells;
+}
 
+folly::coro::Task<void>
+ChunkTranslator::load_cells(OpContext* ctx,
+                            const std::vector<cachinglayer::cid_t>& cids,
+                            Publish publish,
+                            bool) {
+    load_impl(ctx, cids, publish);
+    co_return;
+}
+
+void
+ChunkTranslator::load_impl(OpContext* ctx,
+                           const std::vector<cachinglayer::cid_t>& cids,
+                           const Publish& publish) {
+    const auto priority = ResolveLoadPriority(ctx, load_priority_);
     std::vector<std::string> remote_files;
     remote_files.reserve(cids.size());
     for (auto cid : cids) {
@@ -219,10 +235,8 @@ ChunkTranslator::get_cells(
                                  priority,
                                  writeback_mode_);
         }
-        cells.emplace_back(cid, std::move(chunk));
+        publish(cid, std::move(chunk));
     }
-
-    return cells;
 }
 
 }  // namespace milvus::segcore::storagev1translator

@@ -53,7 +53,6 @@
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "plan/PlanNode.h"
-#include "storage/PrefetchThreadPool.h"
 #include "common/PrefetchContext.h"
 
 namespace milvus {
@@ -467,7 +466,8 @@ Driver::PrefetchAsync() {
     if (auto* ctx = query->get_op_context()) {
         token = folly::cancellation_token_merge(token, ctx->cancellation_token);
     }
-    PrefetchExecutor executor(GetPrefetchThreadPool(), std::move(token));
+    auto executor = PrefetchExecutor::ForRequest(
+        query->get_plan_options().prefetch_group, std::move(token));
     for (auto& op : operators_) {
         op->PrefetchAsync(executor);
     }

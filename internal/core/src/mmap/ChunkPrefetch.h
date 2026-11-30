@@ -20,6 +20,7 @@
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Utils.h"
 #include "common/PrefetchContext.h"
+#include "mmap/CellPrefetchWindow.h"
 
 namespace milvus {
 
@@ -58,12 +59,33 @@ PrefetchColdChunks(cachinglayer::CacheSlot<Cell>& slot,
             }
         }
         if (!cold.empty()) {
-            cachinglayer::SemiInlineGet(slot.PinCells(prefetch.get(), cold));
+            cachinglayer::SemiInlineGet(
+                slot.PinCells(prefetch.get(), cold, nullptr, true));
         }
     } else {
         // The translator owns custom mappings from chunks to cache cells.
-        cachinglayer::SemiInlineGet(slot.PinCells(prefetch.get(), chunks));
+        cachinglayer::SemiInlineGet(
+            slot.PinCells(prefetch.get(), chunks, nullptr, true));
     }
+}
+
+template <typename Cell, typename Project>
+detail::CellPrefetchSource
+MakeSlotPrefetchSource(std::shared_ptr<cachinglayer::CacheSlot<Cell>> slot,
+                       Project project) {
+    return {
+        [slot](int64_t id) { return slot->estimated_cell_bytes(id); },
+        [slot](OpContext* ctx, const auto& ids) {
+            PrefetchColdChunks(*slot, ctx, ids);
+        },
+        [slot, project = std::move(project)](
+            OpContext* ctx, int64_t id, bool* waited) {
+            auto ca =
+                cachinglayer::SemiInlineGet(slot->PinCells(ctx, {id}, waited));
+            auto* chunk = project(ca->get_cell_of(id));
+            AssertInfo(chunk != nullptr, "missing chunk in loaded cell {}", id);
+            return cachinglayer::PinWrapper<Chunk*>(std::move(ca), chunk);
+        }};
 }
 
 }  // namespace milvus

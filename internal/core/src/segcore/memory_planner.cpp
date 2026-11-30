@@ -41,6 +41,7 @@
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
+#include "cachinglayer/StreamingTranslator.h"
 #include "storage/KeyRetriever.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/ThreadPools.h"
@@ -412,7 +413,9 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    BatchReaderFactory reader_factory,
                    const int64_t memory_limit,
                    const milvus::proto::common::LoadPriority priority,
-                   CellFinalizeFunc finalize_cell) {
+                   CellFinalizeFunc finalize_cell,
+                   CellPublishFunc publish,
+                   bool speculative) {
     const auto cell_count = cell_specs.size();
     auto batches = PlanCellLoadBatches(std::move(cell_specs), memory_limit);
     if (batches.empty()) {
@@ -459,12 +462,19 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
             op_ctx ? op_ctx->cancellation_token : folly::CancellationToken();
         milvus::monitor::QueryStageTimer budget_timer(
             milvus::monitor::QueryStage::LoadBatchBudgetWait);
+        const storage::LoadAdmissionRequest request{
+            batch_loading_overhead_bytes, 1};
         const bool budget_admitted =
-            budget.AcquireUntil({batch_loading_overhead_bytes, 1},
-                                budget_priority,
-                                cancellation_token);
+            speculative ? budget.TryAcquire(request, budget_priority)
+                        : budget.AcquireUntil(
+                              request, budget_priority, cancellation_token);
         budget_timer.End(!budget_admitted);
         if (!budget_admitted) {
+            if (speculative) {
+                append_failed_future(
+                    std::make_exception_ptr(cachinglayer::PrefetchDeferred{}));
+                break;
+            }
             // AcquireUntil waits for budget and returns false only when the
             // caller's lifecycle ends before admission.
             append_failed_future(std::make_exception_ptr(SegcoreError(
@@ -487,6 +497,7 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                      budget_guard = std::move(budget_guard),
                      reader_memory_limit,
                      shared_finalizer,
+                     publish,
                      op_ctx]() mutable {
                         // This guard is declared before the Arrow table locals below,
                         // so their shared backing buffers are destroyed before the
@@ -538,8 +549,12 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                                 (*shared_finalizer)(cell_tables, cell.cid);
                             cell_tables.clear();
                             CheckCancellation(op_ctx, -1, "LoadCellBatchAsync");
-                            loaded_cells.push_back(
-                                {cell.cid, std::move(chunk)});
+                            if (publish) {
+                                publish(cell.cid, std::move(chunk));
+                            } else {
+                                loaded_cells.push_back(
+                                    {cell.cid, std::move(chunk)});
+                            }
                         }
                         return loaded_cells;
                     })

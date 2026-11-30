@@ -128,6 +128,14 @@ class ChunkedColumnGroup {
         return num_chunks_;
     }
 
+    detail::CellPrefetchSource
+    PrefetchSource(OpContext* ctx, FieldId field) const {
+        EnsureMaterialized(ctx);
+        return MakeSlotPrefetchSource(slot_, [field](GroupChunk* group) {
+            return group->GetChunkRaw(field);
+        });
+    }
+
     PinWrapper<GroupChunk*>
     GetGroupChunk(milvus::OpContext* op_ctx, int64_t chunk_id) const {
         auto slot = EnsureMaterialized(op_ctx);
@@ -548,6 +556,11 @@ class ProxyChunkColumn : public ChunkedColumnInterface {
     chunk_row_nums(int64_t chunk_id) const override {
         return group_->GetNumRowsUntilChunk(chunk_id + 1) -
                group_->GetNumRowsUntilChunk(chunk_id);
+    }
+
+    detail::CellPrefetchSource
+    MakeCellPrefetchSource(OpContext* ctx) const override {
+        return group_->PrefetchSource(ctx, field_id_);
     }
 
     // TODO(tiered storage): make it async

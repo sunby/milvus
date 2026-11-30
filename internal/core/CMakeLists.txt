@@ -181,6 +181,33 @@ find_package(absl REQUIRED)
 find_package(bson-1.0 REQUIRED)
 find_package(simde REQUIRED)
 find_package(milvus-common REQUIRED)
+# The stack uses a released milvus-common binary. Stage the two template
+# headers locally until the streaming interface ships in a Conan release.
+find_path(MILVUS_CACHE_HEADERS cachinglayer/CacheSlot.h
+          PATHS ${milvus-common_INCLUDE_DIRS} NO_DEFAULT_PATH REQUIRED)
+set(cache_overlay "${CMAKE_CURRENT_BINARY_DIR}/cache-include")
+set(cache_patch "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/milvus-common")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cache_patch}/cache-slot.patch")
+configure_file("${MILVUS_CACHE_HEADERS}/cachinglayer/CacheSlot.h"
+               "${cache_overlay}/stage/cachinglayer/CacheSlot.h" COPYONLY)
+find_program(PATCH_EXECUTABLE patch REQUIRED)
+execute_process(COMMAND "${PATCH_EXECUTABLE}" -fs -p1 -i "${cache_patch}/cache-slot.patch"
+                WORKING_DIRECTORY "${cache_overlay}/stage"
+                RESULT_VARIABLE cache_patch_status)
+if (cache_patch_status)
+    message(FATAL_ERROR "Failed to patch the pinned milvus-common CacheSlot")
+endif()
+file(MAKE_DIRECTORY "${cache_overlay}/cachinglayer")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${cache_overlay}/stage/cachinglayer/CacheSlot.h"
+                "${cache_overlay}/cachinglayer/CacheSlot.h" RESULT_VARIABLE cache_copy_status)
+if (cache_copy_status)
+    message(FATAL_ERROR "Failed to stage CacheSlot")
+endif()
+configure_file("${cache_patch}/StreamingTranslator.h"
+               "${cache_overlay}/cachinglayer/StreamingTranslator.h" COPYONLY)
+include_directories(BEFORE "${cache_overlay}")
+
 if (LINUX)
     find_package(OpenBLAS CONFIG REQUIRED)
 endif()
@@ -494,6 +521,8 @@ foreach(MILVUS_COMMON_INCLUDE_DIR IN LISTS milvus-common_INCLUDE_DIRS)
             DESTINATION include
     )
 endforeach()
+
+install(DIRECTORY "${cache_overlay}/cachinglayer/" DESTINATION include/cachinglayer)
 
 # Install monitor
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/monitor/

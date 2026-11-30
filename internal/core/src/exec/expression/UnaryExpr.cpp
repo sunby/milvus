@@ -801,7 +801,10 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
                                      ChunkedColumnInterface::OffsetView::From(
                                          offsets.data(), offsets.size()),
                                      DataTargetType<milvus::ArrayView>(),
-                                     nullptr});
+                                     nullptr,
+                                     TakePinPolicy::CurrentCell,
+                                     nullptr,
+                                     PrefetchGroup()});
                 AssertInfo(take != nullptr && take->Size() == offsets.size(),
                            "ARRAY equality requires one value per candidate");
                 const auto items = take->template Access<milvus::ArrayView>();
@@ -1275,22 +1278,23 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                                      JsonNumberMatchesOp(*comparison, op_type);
                         }
                     };
-                    index->ExecutorForShreddingData<ColType>(op_ctx_,
-                                                             target_field,
-                                                             executor,
-                                                             nullptr,
-                                                             target_res_view,
-                                                             target_valid_view);
+                    index->ScanShreddingData<ColType>(PrefetchGroup(),
+                                                      op_ctx_,
+                                                      target_field,
+                                                      executor,
+                                                      nullptr,
+                                                      target_res_view,
+                                                      target_valid_view);
                 } else {
                     ShreddingExecutor<ColType, ValType> executor(
                         op_type, pointer, val);
-                    index->ExecutorForShreddingData<ColType>(
-                        op_ctx_,
-                        target_field,
-                        std::move(executor),
-                        nullptr,
-                        target_res_view,
-                        target_valid_view);
+                    index->ScanShreddingData<ColType>(PrefetchGroup(),
+                                                      op_ctx_,
+                                                      target_field,
+                                                      std::move(executor),
+                                                      nullptr,
+                                                      target_res_view,
+                                                      target_valid_view);
                 }
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
@@ -1340,7 +1344,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                     TargetBitmap target_valid(active_count_, true);
                     TargetBitmapView target_valid_view(target_valid);
                     ShreddingArrayBsonExecutor executor(op_type, pointer, val);
-                    index->ExecutorForShreddingData<std::string_view>(
+                    index->ScanShreddingData<std::string_view>(
+                        PrefetchGroup(),
                         op_ctx_,
                         target_field,
                         executor,

@@ -11807,7 +11807,20 @@ ChunkedSegmentSealedImpl::prefetch_vector(milvus::OpContext* op_ctx,
         AssertInfo(vector != nullptr, "invalid vector reader");
         index_reader->Prefetch();
     } else {
-        PrefetchColumn(op_ctx, get_column(runtime, field_id));
+        auto column = get_column(runtime, field_id);
+        if (!column) {
+            return;
+        }
+        column->Prepare(prefetch.get());
+        if (column->num_chunks() > 1 &&
+            column->MakeCellPrefetchSource(prefetch.get()).read) {
+            // The vector field and its first cell are already known while the
+            // filter runs. The raw search kernel submits subsequent batches.
+            prefetch.ctx.cancellation_token = {};
+            column->PrefetchChunks(prefetch.get(), {0});
+            return;
+        }
+        PrefetchColumn(op_ctx, column);
     }
 }
 

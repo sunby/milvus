@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include "common/Common.h"
+#include "common/ColumnarArrayChunk.h"
+
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -1059,10 +1062,15 @@ class SegmentExpr : public Expr {
     MoveCursorForData() {
         const auto rows =
             std::min(batch_size_, active_count_ - current_data_global_pos_);
-        // A leaf short-circuited by its parent does not advance its scan
-        // cursor. The next evaluated call compares the cursor position with
-        // its window start and performs a forward Seek() when needed.
         AdvanceDataCursor(rows);
+        if (element_window_)
+            element_window_->Seek(ComputeRawDataPrefetchStartChunk());
+        if (data_scan_cursor_ &&
+            data_scan_column_->GetLocalFormat() ==
+                ChunkedColumnInterface::LocalFormat::Raw &&
+            data_scan_cursor_->Position() < current_data_global_pos_) {
+            data_scan_cursor_->Seek(current_data_global_pos_);
+        }
     }
 
     void
@@ -1192,6 +1200,7 @@ class SegmentExpr : public Expr {
         }
 
         const auto cursor_prefetch =
+            ENABLE_DRIVER_PREFETCH.load(std::memory_order_relaxed) &&
             target_type != ChunkedColumnInterface::TargetType::None &&
             !raw_prefetch_attempted_;
 
@@ -1202,6 +1211,7 @@ class SegmentExpr : public Expr {
         auto options = ChunkedColumnInterface::ScanOptions::ForData(
             current_data_global_pos_, target_type, pin_policy, cursor_prefetch);
         options.filter = data_scan_filter_;
+        options.prefetch_group = plan_options_.prefetch_group;
         data_scan_cursor_ = data_scan_column_->Scan(op_ctx_, options);
         if (data_scan_cursor_ == nullptr) {
             AssertInfo(data_access_mode_ != DataAccessMode::Scan,
@@ -1218,13 +1228,6 @@ class SegmentExpr : public Expr {
         }
         data_access_mode_ = DataAccessMode::Scan;
         return data_scan_cursor_.get();
-    }
-
-    static bool
-    UsesLegacyChunkPrefetch(const ChunkedColumnInterface* column) {
-        return column == nullptr ||
-               column->GetLocalFormat() ==
-                   ChunkedColumnInterface::LocalFormat::Raw;
     }
 
     static void
@@ -2134,7 +2137,8 @@ class SegmentExpr : public Expr {
                 DataTargetType<T>(),
                 data_take_filter_,
                 TakePinPolicy::CurrentCell,
-                has_candidate_mask ? candidate_mask : nullptr});
+                has_candidate_mask ? candidate_mask : nullptr,
+                PrefetchGroup()});
         if (take == nullptr) {
             return -1;
         }
@@ -2362,11 +2366,40 @@ class SegmentExpr : public Expr {
     // Visit selected physical ARRAY rows while keeping their backing storage
     // pinned, then expose each selected run through the common batch-evaluator
     // contract.
+    // Element kernels use the ordinary column backend for Growing/Vortex. A
+    // raw sealed window has already pinned the physical chunk for these views.
+    template <typename View, typename Range>
+    auto
+    ElementViews(Chunk* pinned, int64_t chunk_id, const Range& range) const {
+        using Physical = std::conditional_t<
+            std::is_same_v<View, ArrayView>,
+            ArrayChunk,
+            std::conditional_t<std::is_same_v<View, ArrayValueView>,
+                               ColumnarArrayChunk,
+                               VectorArrayChunk>>;
+        auto* chunk = dynamic_cast<Physical*>(pinned);
+        AssertInfo(!pinned || chunk,
+                   "unexpected ARRAY representation for cell {}",
+                   chunk_id);
+        if constexpr (std::is_same_v<Range, FixedVector<int32_t>>) {
+            if (!chunk)
+                return GetChunkViewsByOffsets<View>(field_id_, chunk_id, range);
+            return PinWrapper<decltype(chunk->ViewsByOffsets(range))>(
+                chunk->ViewsByOffsets(range));
+        } else {
+            if (!chunk)
+                return GetChunkView<View>(field_id_, chunk_id, range);
+            return PinWrapper<decltype(chunk->Views(range))>(
+                chunk->Views(range));
+        }
+    }
+
     template <typename ElementType,
               typename BatchEvaluator,
               typename... ValTypes>
     size_t
     VisitArrayRowsForElementLevelByOffsets(
+        Chunk* pinned,
         int64_t chunk_id,
         const FixedVector<int32_t>& row_offsets,
         const FixedVector<int32_t>& first_elem_indices,
@@ -2412,8 +2445,8 @@ class SegmentExpr : public Expr {
             };
         // Element-nullable and nested ARRAY rows, Growing and Sealed.
         auto emit_array_value_rows = [&]() {
-            auto pw = GetChunkViewsByOffsets<ArrayValueView>(
-                field_id_, chunk_id, row_offsets);
+            auto pw =
+                ElementViews<ArrayValueView>(pinned, chunk_id, row_offsets);
             const auto& [rows, valid_data] = pw.get();
             AssertInfo(rows.size() == row_offsets.size(),
                        "native list ARRAY row count mismatch: {} vs {}",
@@ -2431,8 +2464,8 @@ class SegmentExpr : public Expr {
         } else if (field_type_ == DataType::VECTOR_ARRAY) {
             if constexpr (std::is_same_v<ElementType, ElementValidityOnly>) {
                 for (size_t i = 0; i < row_offsets.size(); ++i) {
-                    auto pw = GetChunkView<VectorArrayView>(
-                        field_id_,
+                    auto pw = ElementViews<VectorArrayView>(
+                        pinned,
                         chunk_id,
                         std::make_pair(int64_t{row_offsets[i]}, int64_t{1}));
                     const auto& [rows, valid_data] = pw.get();
@@ -2450,8 +2483,7 @@ class SegmentExpr : public Expr {
         } else if (is_native_list_array_) {
             emit_array_value_rows();
         } else if (segment_->type() == SegmentType::Sealed) {
-            auto pw = GetChunkViewsByOffsets<ArrayView>(
-                field_id_, chunk_id, row_offsets);
+            auto pw = ElementViews<ArrayView>(pinned, chunk_id, row_offsets);
             const auto& [rows, valid_data] = pw.get();
             AssertInfo(rows.size() == row_offsets.size(),
                        "ARRAY row count mismatch: {} vs {}",
@@ -2476,7 +2508,8 @@ class SegmentExpr : public Expr {
               typename BatchEvaluator,
               typename... ValTypes>
     int64_t
-    VisitArrayRowsForElementLevel(int64_t chunk_id,
+    VisitArrayRowsForElementLevel(Chunk* pinned,
+                                  int64_t chunk_id,
                                   int64_t start_offset,
                                   int64_t length,
                                   BatchEvaluator& evaluate_batch,
@@ -2517,8 +2550,8 @@ class SegmentExpr : public Expr {
 
         // Element-nullable and nested ARRAY rows, Growing and Sealed.
         auto emit_array_value_rows = [&]() {
-            auto pw = GetChunkView<ArrayValueView>(
-                field_id_, chunk_id, std::make_pair(start_offset, length));
+            auto pw = ElementViews<ArrayValueView>(
+                pinned, chunk_id, std::make_pair(start_offset, length));
             const auto& [rows, valid_data] = pw.get();
             AssertInfo(rows.size() == static_cast<size_t>(length),
                        "native list ARRAY row count mismatch: {} vs {}",
@@ -2531,8 +2564,8 @@ class SegmentExpr : public Expr {
             emit_array_value_rows();
         } else if (field_type_ == DataType::VECTOR_ARRAY) {
             if constexpr (std::is_same_v<ElementType, ElementValidityOnly>) {
-                auto pw = GetChunkView<VectorArrayView>(
-                    field_id_, chunk_id, std::make_pair(start_offset, length));
+                auto pw = ElementViews<VectorArrayView>(
+                    pinned, chunk_id, std::make_pair(start_offset, length));
                 const auto& [rows, valid_data] = pw.get();
                 AssertInfo(rows.size() == static_cast<size_t>(length),
                            "VECTOR_ARRAY row count mismatch: {} vs {}",
@@ -2549,8 +2582,8 @@ class SegmentExpr : public Expr {
             emit_array_value_rows();
         } else if (segment_->type() == SegmentType::Sealed) {
             // Legacy ARRAY rows from a Sealed segment's chunked storage.
-            auto pw = GetChunkView<ArrayView>(
-                field_id_, chunk_id, std::make_pair(start_offset, length));
+            auto pw = ElementViews<ArrayView>(
+                pinned, chunk_id, std::make_pair(start_offset, length));
             const auto& [rows, valid_data] = pw.get();
             AssertInfo(rows.size() == static_cast<size_t>(length),
                        "ARRAY row count mismatch: {} vs {}",
@@ -2754,6 +2787,24 @@ class SegmentExpr : public Expr {
                 row.row_id, row.element_index, static_cast<int32_t>(run_len)};
         };
 
+        auto column = CaptureDataScanResources().first;
+        auto window =
+            column ? milvus::detail::MakeCellPrefetchWindow(
+                         *column,
+                         op_ctx_,
+                         PrefetchGroup(),
+                         element_ids->size(),
+                         [&](int64_t pos) -> int64_t {
+                             auto row =
+                                 struct_element_offsets
+                                     ->ElementIDToRowInfo((*element_ids)[pos])
+                                     .row_id;
+                             auto id = GetChunkByOffset(field_id_, row).first;
+                             return use_skip && skip_func(skip_view_, id)
+                                        ? -1
+                                        : static_cast<int64_t>(id);
+                         })
+                   : nullptr;
         while (i < element_ids->size()) {
             // Start of a new chunk batch
             auto run = resolve_run(i);
@@ -2808,8 +2859,11 @@ class SegmentExpr : public Expr {
 
             // Fetch one physical ARRAY row per run, then expose each run's
             // logical elements through the common batch-evaluator contract.
+            auto pin = window ? window->Pin(batch_start, chunk_id)
+                              : PinWrapper<Chunk*>{};
             const auto batch_pos =
                 VisitArrayRowsForElementLevelByOffsets<ElementType>(
+                    window ? pin.get() : nullptr,
                     chunk_id,
                     offsets,
                     first_elem_indices,
@@ -2861,7 +2915,36 @@ class SegmentExpr : public Expr {
         const bool use_skip = CanSkipElementLevelChunks(skip_func);
 
         auto column = CaptureDataScanResources().first;
-        if (UsesLegacyChunkPrefetch(column.get())) {
+        if (!element_window_initialized_) {
+            element_window_initialized_ = true;
+            if (column && segment_->type() == SegmentType::Sealed) {
+                element_window_ = milvus::detail::MakeCellPrefetchWindow(
+                    *column,
+                    op_ctx_,
+                    PrefetchGroup(),
+                    num_data_chunk_,
+                    [this, column, struct_element_offsets, use_skip, skip_func](
+                        int64_t id) -> int64_t {
+                        const auto begin = column->GetNumRowsUntilChunk(id);
+                        const auto end = std::min<int64_t>(
+                            column->GetNumRowsUntilChunk(id + 1),
+                            active_count_);
+                        if (begin >= end ||
+                            (use_skip && skip_func(skip_view_, id)))
+                            return -1;
+                        return struct_element_offsets
+                                           ->ElementIDRangeOfRow(begin)
+                                           .first ==
+                                       struct_element_offsets
+                                           ->ElementIDRangeOfRow(end)
+                                           .first
+                                   ? -1
+                                   : id;
+                    });
+            }
+        }
+        if (!column && segment_->type() == SegmentType::Sealed &&
+            PrefetchGroup()) {
             EnsureRawDataPrefetched();
         }
 
@@ -2908,9 +2991,13 @@ class SegmentExpr : public Expr {
                                    values...);
                 }
                 processed_elems += element_count;
-            } else {
+            } else if (const auto element_count = get_element_count();
+                       element_count > 0) {
+                auto pin = element_window_ ? element_window_->Pin(i, i)
+                                           : PinWrapper<Chunk*>{};
                 const auto chunk_processed_elems =
                     VisitArrayRowsForElementLevel<ElementType>(
+                        element_window_ ? pin.get() : nullptr,
                         i,
                         data_pos,
                         size,
@@ -2920,7 +3007,6 @@ class SegmentExpr : public Expr {
                         value_buffer,
                         valid_buffer,
                         values...);
-                const auto element_count = get_element_count();
                 AssertInfo(chunk_processed_elems == element_count,
                            "ARRAY element count mismatch: {} vs {}",
                            chunk_processed_elems,
@@ -4605,12 +4691,20 @@ class SegmentExpr : public Expr {
             prefetch.AccountRetainedPin();
         }
         if (exec_path_ == ExprExecPath::RawData) {
-            auto column = CaptureDataScanResources().first;
-            if (!UsesLegacyChunkPrefetch(column.get())) {
-                // Non-raw formats own their cell selection and pinning.
-                // Legacy chunk prefetch would eagerly load the full column
-                // and defeat their cache policy.
+            if (segment_->type() != SegmentType::Sealed) {
                 return;
+            }
+            if (auto column = CaptureDataScanResources().first) {
+                if (column->GetLocalFormat() !=
+                    ChunkedColumnInterface::LocalFormat::Raw) {
+                    return;
+                }
+                column->Prepare(ctx);
+                // A single raw cell is already an exact hint. Multi-cell readers
+                // choose their batches once the scan or offsets are known.
+                if (column->num_chunks() != 1) {
+                    return;
+                }
             }
             if (ShouldPrefetchRawDataEagerly()) {
                 raw_prefetch_attempted_ = true;
@@ -4662,6 +4756,13 @@ class SegmentExpr : public Expr {
     virtual bool
     IsElementLevelExpression() const {
         return false;
+    }
+
+    std::optional<uint64_t>
+    PrefetchGroup() const {
+        if (ENABLE_DRIVER_PREFETCH.load(std::memory_order_relaxed))
+            return plan_options_.prefetch_group;
+        return std::nullopt;
     }
 
     size_t
@@ -4793,6 +4894,8 @@ class SegmentExpr : public Expr {
     // True only when PrefetchAsync() was requested but deliberately deferred
     // for a leading zero-element batch. A by-offset reader may resume this
     // request; iterative readers that never requested prefetch stay lazy.
+    bool element_window_initialized_{false};
+    std::unique_ptr<milvus::detail::CellPrefetchWindow> element_window_;
     bool raw_data_prefetch_deferred_{false};
     size_t raw_data_prefetch_start_chunk_{0};
     std::string trace_id_;

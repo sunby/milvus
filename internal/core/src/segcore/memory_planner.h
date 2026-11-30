@@ -159,6 +159,9 @@ using BatchReaderFactory =
 using CellFinalizeFunc = std::function<std::unique_ptr<milvus::GroupChunk>(
     const std::vector<std::shared_ptr<arrow::Table>>& tables, int64_t cid)>;
 
+using CellPublishFunc =
+    std::function<void(int64_t, std::unique_ptr<milvus::GroupChunk>)>;
+
 /**
  * Load cells in batches using a pluggable reader factory. Cells are sorted by
  * (file_idx, local_rg_offset) and grouped into IO-merged batches.
@@ -184,7 +187,9 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    BatchReaderFactory reader_factory,
                    int64_t memory_limit,
                    milvus::proto::common::LoadPriority priority,
-                   CellFinalizeFunc finalize_cell);
+                   CellFinalizeFunc finalize_cell,
+                   CellPublishFunc publish = {},
+                   bool speculative = false);
 
 /**
  * Creates a BatchReaderFactory that reads from Parquet files via

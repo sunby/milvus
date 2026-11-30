@@ -395,6 +395,23 @@ GroupChunkTranslator::get_global_row_group_idx(size_t file_idx,
 std::vector<std::pair<cachinglayer::cid_t, std::unique_ptr<milvus::GroupChunk>>>
 GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
                                 const std::vector<cachinglayer::cid_t>& cids) {
+    return load_impl(ctx, cids, {}, false);
+}
+
+folly::coro::Task<void>
+GroupChunkTranslator::load_cells(OpContext* ctx,
+                                 const std::vector<cachinglayer::cid_t>& cids,
+                                 Publish publish,
+                                 bool speculative) {
+    load_impl(ctx, cids, publish, speculative);
+    co_return;
+}
+
+GroupChunkTranslator::CellResults
+GroupChunkTranslator::load_impl(OpContext* ctx,
+                                const std::vector<cachinglayer::cid_t>& cids,
+                                const Publish& publish,
+                                bool speculative) {
     const auto t1 = std::chrono::high_resolution_clock::now();
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
     // Check for cancellation before loading group chunks
@@ -472,7 +489,9 @@ GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
         std::move(factory),
         FieldDataLoadBatchSplitTargetBytes(),
         priority,
-        std::move(finalize_cell));
+        std::move(finalize_cell),
+        publish,
+        speculative);
 
     LOG_INFO(
         "[StorageV2] translator {} submits {} batch tasks for column group {}",
@@ -515,6 +534,9 @@ GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
     }
     if (first_error) {
         std::rethrow_exception(first_error);
+    }
+    if (publish) {
+        return cells;
     }
 
     for (auto cid : cids) {

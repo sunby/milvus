@@ -39,6 +39,9 @@ class PrefetchExecutor {
         : pool_(std::move(pool)), stop_(std::move(stop)) {
     }
 
+    static PrefetchExecutor
+    ForRequest(uint64_t group, folly::CancellationToken stop = {});
+
     folly::Future<folly::Unit>
     Submit(folly::Function<void()> work) const;
 
@@ -52,6 +55,9 @@ class PrefetchExecutor {
     IsStopped(const OpContext* ctx = nullptr);
 
  private:
+    struct Dispatcher;
+    std::shared_ptr<Dispatcher> dispatcher_;
+    uint64_t group_{0};
     std::shared_ptr<folly::CPUThreadPoolExecutor> pool_;
     folly::CancellationToken stop_;
 };

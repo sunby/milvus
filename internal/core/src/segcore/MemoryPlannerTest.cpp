@@ -37,6 +37,7 @@
 #include "gtest/gtest.h"
 #include "milvus-storage/common/metadata.h"
 #include "segcore/memory_planner.h"
+#include "cachinglayer/StreamingTranslator.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
@@ -607,6 +608,37 @@ TEST(LoadCellBatchAsync, CancellationStopsMidBatchFinalize) {
         EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::FollyCancel);
     }
     EXPECT_LT(finalized.load(), specs.size());
+}
+
+TEST(LoadCellBatchAsync, SpeculationDeclinesAnOccupiedSlot) {
+    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto old_slots = budget.CapacitySlots();
+    budget.SetCapacitySlots(1);
+    auto restore =
+        folly::makeGuard([&] { budget.SetCapacitySlots(old_slots); });
+    auto lease = budget.TryAcquireLease(
+        {1, 1}, milvus::storage::LoadAdmissionPriority::High);
+    ASSERT_TRUE(lease);
+    std::vector<CellSpec> cells{{0, 0, 0, 1, 1}};
+    auto futures = LoadCellBatchAsync(nullptr,
+                                      cells,
+                                      MakeMockReaderFactory(),
+                                      8,
+                                      milvus::proto::common::LoadPriority::HIGH,
+                                      MakeMockCellFinalizer(),
+                                      {},
+                                      true);
+    ASSERT_EQ(futures.size(), 1);
+    EXPECT_THROW(std::move(futures.front()).get(),
+                 milvus::cachinglayer::PrefetchDeferred);
+    lease.reset();
+    auto demand = LoadCellBatchAsync(nullptr,
+                                     cells,
+                                     MakeMockReaderFactory(),
+                                     8,
+                                     milvus::proto::common::LoadPriority::HIGH,
+                                     MakeMockCellFinalizer());
+    EXPECT_EQ(CollectLoadedCells(demand).size(), 1);
 }
 
 TEST(LoadCellBatchAsync, CancellationWhileWaitingForBudgetSkipsRead) {

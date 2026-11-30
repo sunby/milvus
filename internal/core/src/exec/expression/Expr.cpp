@@ -83,7 +83,7 @@ ExprSet::PrefetchAsync(const PrefetchExecutor& pool) {
         exprs_.front()->PrefetchAsync(pool);
         return;
     }
-    auto batch = std::make_shared<index::JsonStatsPrefetchBatch>();
+    auto batch = std::make_shared<index::JsonStatsPrefetchBatch>(true);
     for (const auto& expr : exprs_) {
         expr->PrefetchAsync(pool, batch);
     }
@@ -113,8 +113,11 @@ SegmentExpr::PrefetchJsonStats(OpContext* ctx,
         if (stats && !ctx->cancellation_token.isCancellationRequested()) {
             milvus::monitor::QueryStageTimer columns(
                 milvus::monitor::QueryStage::JsonStatsPrefetchColumns);
-            PrefetchJsonStatsPath(
-                ctx, *stats, index::JsonPointer(nested_path_), batch);
+            index::JsonStatsPrefetchBatch local(true);
+            PrefetchJsonStatsPath(ctx,
+                                  *stats,
+                                  index::JsonPointer(nested_path_),
+                                  batch ? batch : &local);
         }
     } catch (const std::exception& e) {
         // This is speculative: a preceding predicate may short-circuit.
@@ -481,7 +484,10 @@ CompileExpression(const expr::TypedExprPtr& expr,
             op_ctx,
             context->get_segment(),
             context->get_active_count(),
-            context->query_config()->get_expr_batch_size());
+            context->query_config()->get_expr_batch_size(),
+            ENABLE_DRIVER_PREFETCH.load(std::memory_order_relaxed)
+                ? std::optional(plan_options.prefetch_group)
+                : std::nullopt);
     } else if (auto casted_expr =
                    std::dynamic_pointer_cast<const milvus::expr::ExistsExpr>(
                        expr)) {

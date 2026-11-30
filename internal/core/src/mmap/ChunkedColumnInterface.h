@@ -32,6 +32,7 @@
 #include "common/SealedOffsetMapping.h"
 #include "common/bson_view.h"
 #include "mmap/ChunkedColumnScanCommon.h"
+#include "mmap/CellPrefetchWindow.h"
 #include "index/FieldChunkMetricsProvider.h"
 namespace milvus {
 
@@ -229,6 +230,11 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
 
     virtual PinWrapper<Chunk*>
     GetChunk(milvus::OpContext* op_ctx, int64_t chunk_id) const = 0;
+
+    virtual detail::CellPrefetchSource
+    MakeCellPrefetchSource(OpContext*) const {
+        return {};
+    }
 
     virtual std::vector<PinWrapper<Chunk*>>
     GetAllChunks(milvus::OpContext* op_ctx) const = 0;
