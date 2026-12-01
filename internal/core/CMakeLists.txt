@@ -190,8 +190,9 @@ set(cache_patch "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/milvus-common")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cache_patch}/cache-slot.patch")
 configure_file("${MILVUS_CACHE_HEADERS}/cachinglayer/CacheSlot.h"
                "${cache_overlay}/stage/cachinglayer/CacheSlot.h" COPYONLY)
-find_program(PATCH_EXECUTABLE patch REQUIRED)
-execute_process(COMMAND "${PATCH_EXECUTABLE}" -fs -p1 -i "${cache_patch}/cache-slot.patch"
+find_package(Git REQUIRED)
+execute_process(COMMAND "${GIT_EXECUTABLE}" --work-tree=. apply --no-index -p1
+                        -- "${cache_patch}/cache-slot.patch"
                 WORKING_DIRECTORY "${cache_overlay}/stage"
                 RESULT_VARIABLE cache_patch_status)
 if (cache_patch_status)
