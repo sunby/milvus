@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"testing"
 	"time"
 
@@ -28,10 +29,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
-	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -45,20 +43,13 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache/metacachetest"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
-	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
-	"github.com/milvus-io/milvus/internal/querycoordv2/assign"
-	"github.com/milvus-io/milvus/internal/querycoordv2/balance"
-	"github.com/milvus-io/milvus/internal/querycoordv2/checkers"
-	"github.com/milvus-io/milvus/internal/querycoordv2/dist"
-	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/observers"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	"github.com/milvus-io/milvus/internal/querycoordv2/task"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	streamingcoordclient "github.com/milvus-io/milvus/internal/streamingcoord/client"
 	"github.com/milvus-io/milvus/internal/streamingcoord/client/assignment"
@@ -108,22 +99,14 @@ type ServiceSuite struct {
 	nodes         []int64
 
 	// Dependencies
-	kv                 kv.MetaKv
-	store              metastore.QueryCoordCatalog
-	dist               *meta.DistributionManager
-	meta               *meta.Meta
-	targetMgr          *meta.TargetManager
-	broker             *meta.MockBroker
-	targetObserver     *observers.TargetObserver
-	collectionObserver *observers.CollectionObserver
-	cluster            *session.MockCluster
-	nodeMgr            *session.NodeManager
-	jobScheduler       *job.Scheduler
-	taskScheduler      *task.MockScheduler
-	balancer           balance.Balance
-
-	distMgr        *meta.DistributionManager
-	distController *dist.MockController
+	kv        kv.MetaKv
+	store     metastore.QueryCoordCatalog
+	dist      *meta.DistributionManager
+	meta      *meta.Meta
+	targetMgr *meta.TargetManager
+	broker    *meta.MockBroker
+	cluster   *session.MockCluster
+	nodeMgr   *session.NodeManager
 
 	proxyManager *proxyutil.MockProxyClientManager
 
@@ -214,6 +197,15 @@ func (suite *ServiceSuite) SetupSuite() {
 		101, 102, 103, 104, 105,
 	}
 
+	// Keep enough SNs so resource-group capacity tests exercise the QN bound.
+	streamingNodes := typeutil.NewUniqueSet()
+	for i := 0; i <= len(suite.nodes); i++ {
+		streamingNodes.Insert(int64(10001 + i))
+	}
+	suite.T().Cleanup(withStreamingQueryNodes(map[string]typeutil.UniqueSet{
+		meta.DefaultResourceGroupName: streamingNodes,
+	}))
+
 	suite.proxyManager = proxyutil.NewMockProxyClientManager(suite.T())
 	suite.proxyManager.EXPECT().InvalidateCollectionMetaCache(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	suite.proxyManager.EXPECT().InvalidateShardLeaderCache(mock.Anything, mock.Anything).Return(nil).Maybe()
@@ -255,16 +247,6 @@ func (suite *ServiceSuite) SetupTest() {
 	suite.broker = meta.NewMockBroker(suite.T())
 	suite.targetMgr = meta.NewTargetManager(suite.broker, suite.meta, suite.metaStore)
 	suite.cluster = session.NewMockCluster(suite.T())
-	suite.cluster.EXPECT().SyncDistribution(mock.Anything, mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
-	suite.targetObserver = observers.NewTargetObserver(
-		suite.meta,
-		suite.targetMgr,
-		suite.dist,
-		suite.broker,
-		suite.cluster,
-		suite.nodeMgr,
-	)
-	suite.targetObserver.Start()
 	for _, node := range suite.nodes {
 		suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 			NodeID:   node,
@@ -273,36 +255,9 @@ func (suite *ServiceSuite) SetupTest() {
 		}))
 		suite.meta.HandleNodeUp(context.TODO(), node)
 	}
-	suite.jobScheduler = job.NewScheduler(suite.T().Context())
-	suite.jobScheduler.Start()
-	suite.T().Cleanup(suite.jobScheduler.Stop)
-	suite.taskScheduler = task.NewMockScheduler(suite.T())
-	suite.taskScheduler.EXPECT().GetSegmentTaskDeltaSnapshot(mock.Anything, mock.Anything).Return(task.NewSegmentTaskDeltaSnapshot(nil, nil)).Maybe()
-	suite.taskScheduler.EXPECT().GetChannelTaskDelta(mock.Anything, mock.Anything).Return(0).Maybe()
-	assign.ResetGlobalAssignPolicyFactoryForTest()
-	assign.InitGlobalAssignPolicyFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.meta, suite.targetMgr)
-	suite.balancer = balance.NewRowCountBasedBalancer(
-		suite.taskScheduler,
-		suite.nodeMgr,
-		suite.dist,
-		suite.targetMgr,
-	)
 	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	suite.distMgr = meta.NewDistributionManager(suite.nodeMgr)
-	suite.distController = dist.NewMockController(suite.T())
-
-	suite.collectionObserver = observers.NewCollectionObserver(
-		suite.dist,
-		suite.meta,
-		suite.targetMgr,
-		suite.targetObserver,
-		&checkers.CheckerController{},
-		suite.proxyManager,
-	)
-	suite.collectionObserver.Start()
 
 	suite.server = &Server{
-		jobScheduler:        suite.jobScheduler,
 		idAllocator:         params.RandomIncrementIDAllocator(),
 		kv:                  suite.kv,
 		etcdCli:             cli,
@@ -313,26 +268,12 @@ func (suite *ServiceSuite) SetupTest() {
 		meta:                suite.meta,
 		targetMgr:           suite.targetMgr,
 		broker:              suite.broker,
-		targetObserver:      suite.targetObserver,
-		collectionObserver:  suite.collectionObserver,
 		nodeMgr:             suite.nodeMgr,
 		cluster:             suite.cluster,
-		taskScheduler:       suite.taskScheduler,
-		distController:      suite.distController,
 		ctx:                 context.Background(),
 		metricsRequest:      metricsinfo.NewMetricsRequest(),
 		proxyClientManager:  suite.proxyManager,
 	}
-
-	// Initialize checkerController to prevent nil pointer dereference in handleNodeUp
-	suite.server.checkerController = checkers.NewCheckerController(
-		suite.meta,
-		suite.dist,
-		suite.targetMgr,
-		suite.nodeMgr,
-		suite.taskScheduler,
-		suite.broker,
-	)
 
 	suite.server.registerMetricsRequest()
 	suite.server.UpdateStateCode(commonpb.StateCode_Healthy)
@@ -756,10 +697,7 @@ func (suite *ServiceSuite) TestTransferNode() {
 
 	server.resourceObserver = observers.NewResourceObserver(server.meta)
 	server.resourceObserver.Start()
-	server.replicaObserver = observers.NewReplicaObserver(server.meta, server.dist, server.targetMgr)
-	server.replicaObserver.Start()
 	defer server.resourceObserver.Stop()
-	defer server.replicaObserver.Stop()
 
 	_, err := server.meta.AddResourceGroup(ctx, "rg1", &rgpb.ResourceGroupConfig{
 		Requests: &rgpb.ResourceGroupLimit{NodeNum: 0},
@@ -771,16 +709,6 @@ func (suite *ServiceSuite) TestTransferNode() {
 		Limits:   &rgpb.ResourceGroupLimit{NodeNum: 0},
 	})
 	suite.NoError(err)
-	suite.meta.PutCollection(ctx, utils.CreateTestCollection(1, 2))
-	suite.meta.Put(ctx, meta.NewReplica(
-		&querypb.Replica{
-			ID:            1,
-			CollectionID:  1,
-			Nodes:         []int64{},
-			ResourceGroup: "rg1",
-		},
-		typeutil.NewUniqueSet(),
-	))
 	// test transfer node
 	resp, err := server.TransferNode(ctx, &milvuspb.TransferNodeRequest{
 		SourceResourceGroup: meta.DefaultResourceGroupName,
@@ -792,22 +720,8 @@ func (suite *ServiceSuite) TestTransferNode() {
 
 	suite.Eventually(func() bool {
 		nodes, err := server.meta.GetNodes(ctx, "rg1")
-		if err != nil || len(nodes) != 1 {
-			return false
-		}
-		nodesInReplica := server.meta.ReplicaManager.Get(ctx, 1).GetNodes()
-		return len(nodesInReplica) == 1
+		return err == nil && len(nodes) == 1
 	}, 5*time.Second, 100*time.Millisecond)
-
-	suite.meta.Put(ctx, meta.NewReplica(
-		&querypb.Replica{
-			ID:            2,
-			CollectionID:  1,
-			Nodes:         []int64{},
-			ResourceGroup: "rg2",
-		},
-		typeutil.NewUniqueSet(),
-	))
 
 	// test transfer node meet non-exist source rg
 	resp, err = server.TransferNode(ctx, &milvuspb.TransferNodeRequest{
@@ -1462,6 +1376,16 @@ func (suite *ServiceSuite) TestGetMetrics() {
 	suite.NoError(err)
 	suite.Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 
+	// Keep the legacy management endpoint's empty-list response after removing
+	// its unused scheduler.
+	metricReq[metricsinfo.MetricTypeKey] = metricsinfo.AllTaskKey
+	req, err = json.Marshal(metricReq)
+	suite.Require().NoError(err)
+	resp, err = server.GetMetrics(ctx, &milvuspb.GetMetricsRequest{Request: string(req)})
+	suite.NoError(err)
+	suite.NoError(merr.Error(resp.GetStatus()))
+	suite.Equal("[]", resp.GetResponse())
+
 	// Test when server is not healthy
 	server.UpdateStateCode(commonpb.StateCode_Initializing)
 	resp, err = server.GetMetrics(ctx, &milvuspb.GetMetricsRequest{
@@ -1470,6 +1394,21 @@ func (suite *ServiceSuite) TestGetMetrics() {
 	})
 	suite.NoError(err)
 	suite.Equal(resp.GetStatus().GetCode(), merr.Code(merr.ErrServiceNotReady))
+}
+
+func (suite *ServiceSuite) TestLegacyMetadataMetrics() {
+	for _, request := range []map[string]string{
+		{metricsinfo.MetricTypeKey: metricsinfo.DistKey},
+		{metricsinfo.MetricTypeKey: metricsinfo.TargetKey},
+		{metricsinfo.MetricTypeKey: metricsinfo.TargetKey, metricsinfo.MetricRequestParamTargetScopeKey: strconv.Itoa(int(meta.NextTarget))},
+		{metricsinfo.MetricTypeKey: metricsinfo.ResourceGroupKey},
+	} {
+		payload, err := json.Marshal(request)
+		suite.Require().NoError(err)
+		resp, err := suite.server.GetMetrics(context.Background(), &milvuspb.GetMetricsRequest{Request: string(payload)})
+		suite.Require().NoError(merr.CheckRPCCall(resp, err))
+		suite.True(json.Valid([]byte(resp.GetResponse())), "legacy metadata metrics must remain valid JSON: %v", request)
+	}
 }
 
 func (suite *ServiceSuite) TestGetReplicas() {
@@ -1724,31 +1663,19 @@ func (suite *ServiceSuite) TestGetShardLeadersWithUnserviceableShards() {
 }
 
 func (suite *ServiceSuite) TestHandleNodeUp() {
-	suite.server.replicaObserver = observers.NewReplicaObserver(
-		suite.server.meta,
-		suite.server.dist,
-		suite.server.targetMgr,
-	)
 	suite.server.resourceObserver = observers.NewResourceObserver(
 		suite.server.meta,
 	)
-	suite.server.replicaObserver.Start()
-	defer suite.server.replicaObserver.Stop()
 	suite.server.resourceObserver.Start()
 	defer suite.server.resourceObserver.Stop()
 
 	ctx := context.Background()
 	server := suite.server
-	suite.server.meta.PutCollection(ctx, utils.CreateTestCollection(1, 1))
-	suite.server.meta.Put(ctx, meta.NewReplica(
-		&querypb.Replica{
-			ID:            1,
-			CollectionID:  1,
-			Nodes:         []int64{},
-			ResourceGroup: meta.DefaultResourceGroupName,
-		},
-		typeutil.NewUniqueSet(),
-	))
+	// A node that disappeared before its event is handled must not be registered.
+	server.handleNodeUp(111)
+	nodesBefore, err := server.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
+	suite.Require().NoError(err)
+	suite.NotContains(nodesBefore, int64(111))
 
 	suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 		NodeID:   111,
@@ -1756,15 +1683,9 @@ func (suite *ServiceSuite) TestHandleNodeUp() {
 		Hostname: "localhost",
 	}))
 	server.handleNodeUp(111)
-	// wait for async update by observer
-	suite.Eventually(func() bool {
-		nodes := suite.server.meta.ReplicaManager.Get(ctx, 1).GetNodes()
-		nodesInRG, _ := suite.server.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
-		return len(nodes) == len(nodesInRG)
-	}, 5*time.Second, 100*time.Millisecond)
-	nodes := suite.server.meta.ReplicaManager.Get(ctx, 1).GetNodes()
-	nodesInRG, _ := suite.server.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
-	suite.ElementsMatch(nodes, nodesInRG)
+	nodes, err := server.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
+	suite.Require().NoError(err)
+	suite.ElementsMatch(append(nodesBefore, int64(111)), nodes)
 }
 
 // loadLegacyMetadata seeds retained legacy RPC fixtures explicitly. QueryView
@@ -2068,301 +1989,8 @@ func (suite *ServiceSuite) fetchHeartbeats(time time.Time) {
 	}
 }
 
-func TestClearPrewarmForceSyncWarmup(t *testing.T) {
-	ctx := context.Background()
-	collectionID := int64(9000)
-	partitionA := int64(9001)
-	partitionB := int64(9002)
-
-	store := &catalogmocks.QueryCoordCatalog{}
-	store.Test(t)
-	store.EXPECT().SaveCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-	store.EXPECT().SaveCollection(mock.Anything, mock.Anything).Return(nil).Once()
-	store.EXPECT().SavePartition(mock.Anything, mock.Anything).Return(nil).Twice()
-
-	collectionMeta := meta.NewMeta(params.RandomIncrementIDAllocator(), store, session.NewNodeManager(), metacache.NewMetaStore(nil))
-	server := &Server{meta: collectionMeta}
-
-	err := collectionMeta.PutCollection(ctx,
-		&meta.Collection{
-			CollectionLoadInfo: &querypb.CollectionLoadInfo{
-				CollectionID:    collectionID,
-				ForceSyncWarmup: true,
-			},
-		},
-		&meta.Partition{
-			PartitionLoadInfo: &querypb.PartitionLoadInfo{
-				CollectionID:    collectionID,
-				PartitionID:     partitionA,
-				ForceSyncWarmup: true,
-			},
-		},
-		&meta.Partition{
-			PartitionLoadInfo: &querypb.PartitionLoadInfo{
-				CollectionID:    collectionID,
-				PartitionID:     partitionB,
-				ForceSyncWarmup: true,
-			},
-		},
-	)
-	assert.NoError(t, err)
-
-	err = server.clearPrewarmForceSyncWarmup(ctx, collectionID, partitionA)
-	assert.NoError(t, err)
-	assert.False(t, collectionMeta.GetPartition(ctx, partitionA).GetForceSyncWarmup())
-	assert.True(t, collectionMeta.GetPartition(ctx, partitionB).GetForceSyncWarmup())
-	assert.True(t, collectionMeta.GetCollection(ctx, collectionID).GetForceSyncWarmup())
-
-	err = server.clearPrewarmForceSyncWarmup(ctx, collectionID, partitionB)
-	assert.NoError(t, err)
-	assert.False(t, collectionMeta.GetPartition(ctx, partitionB).GetForceSyncWarmup())
-	assert.False(t, collectionMeta.GetCollection(ctx, collectionID).GetForceSyncWarmup())
-}
-
-type blockingQueryCoordJob struct {
-	*job.BaseJob
-	started chan struct{}
-	release chan struct{}
-}
-
-func newBlockingQueryCoordJob(ctx context.Context, collectionID int64) *blockingQueryCoordJob {
-	return &blockingQueryCoordJob{
-		BaseJob: job.NewBaseJob(ctx, 1, collectionID),
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-}
-
-func (j *blockingQueryCoordJob) PreExecute() error {
-	return nil
-}
-
-func (j *blockingQueryCoordJob) Execute() error {
-	close(j.started)
-	select {
-	case <-j.release:
-		return nil
-	case <-j.Context().Done():
-		return j.Context().Err()
-	}
-}
-
-func (suite *ServiceSuite) TestPrewarmReturnsTaskBeforeSchedulerJobCompletes() {
-	mockey.PatchConvey("TestPrewarmReturnsTaskBeforeSchedulerJobCompletes", suite.T(), func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		collectionID := int64(9003)
-		partitionID := int64(9004)
-		nodeID := int64(1)
-		segmentID := int64(9005)
-		namespace := "tenant-a"
-		schema := &schemapb.CollectionSchema{
-			EnableNamespace: true,
-			Properties: []*commonpb.KeyValuePair{
-				{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-			},
-		}
-
-		mockey.Mock((*Server).waitPrewarmPartitionLoaded).Return(nil).Build()
-
-		suite.server.UpdateStateCode(commonpb.StateCode_Healthy)
-		collection := utils.CreateTestCollection(collectionID, 1)
-		suite.metaStore.PutCollection(&metacache.CollectionInfo{ID: collectionID, Schema: schema})
-		partition := utils.CreateTestPartition(collectionID, partitionID)
-		partition.LoadPercentage = 100
-		suite.Require().NoError(suite.meta.PutCollection(ctx, collection, partition))
-		suite.dist.SegmentDistManager.Update(nodeID, utils.CreateTestSegment(collectionID, partitionID, segmentID, nodeID, 1, "test-channel"))
-
-		blockingJob := newBlockingQueryCoordJob(ctx, collectionID)
-		suite.Require().NoError(suite.jobScheduler.Add(blockingJob))
-		select {
-		case <-blockingJob.started:
-		case <-ctx.Done():
-			suite.FailNow("blocking job did not start")
-		}
-
-		suite.cluster.EXPECT().
-			Prewarm(mock.Anything, nodeID, mock.MatchedBy(func(req *querypb.PrewarmRequest) bool {
-				return req.GetCollectionID() == collectionID &&
-					len(req.GetPartitionIDs()) == 1 && req.GetPartitionIDs()[0] == partitionID &&
-					len(req.GetSegmentIDs()) == 1 && req.GetSegmentIDs()[0] == segmentID
-			})).
-			Return(merr.Success(), nil).
-			Once()
-
-		resp, err := suite.server.Prewarm(ctx, &querypb.PrewarmRequest{
-			Base: &commonpb.MsgBase{
-				MsgID: 10001,
-			},
-			Schema:       schema,
-			Namespace:    &namespace,
-			CollectionID: collectionID,
-			PartitionIDs: []int64{partitionID},
-		})
-
-		suite.NoError(err)
-		suite.True(merr.Ok(resp.GetStatus()))
-		suite.Equal("prewarm_10001", resp.GetTaskID())
-
-		describe, err := suite.server.DescribePrewarmTask(ctx, &querypb.DescribePrewarmTaskRequest{
-			TaskID: resp.GetTaskID(),
-		})
-		suite.NoError(err)
-		suite.True(merr.Ok(describe.GetStatus()))
-		suite.Equal(querypb.PrewarmTaskState_PrewarmTaskStatePending, describe.GetState())
-		suite.EqualValues(0, describe.GetProgress())
-
-		close(blockingJob.release)
-		suite.Eventually(func() bool {
-			describe, err := suite.server.DescribePrewarmTask(ctx, &querypb.DescribePrewarmTaskRequest{
-				TaskID: resp.GetTaskID(),
-			})
-			return err == nil &&
-				merr.Ok(describe.GetStatus()) &&
-				describe.GetState() == querypb.PrewarmTaskState_PrewarmTaskStateCompleted &&
-				describe.GetProgress() == 100
-		}, 3*time.Second, 50*time.Millisecond)
-	})
-}
-
-func (suite *ServiceSuite) TestDescribePrewarmTaskReportsFailedTask() {
-	ctx := context.Background()
-	taskID := "prewarm_failed"
-	expectedErr := merr.WrapErrServiceInternalMsg("mock prewarm failure")
-
-	suite.server.initPrewarmTaskStore()
-	suite.server.prewarmTasks.create(taskID)
-	suite.server.prewarmTasks.fail(taskID, expectedErr)
-
-	resp, err := suite.server.DescribePrewarmTask(ctx, &querypb.DescribePrewarmTaskRequest{
-		TaskID: taskID,
-	})
-	suite.NoError(err)
-	suite.True(merr.Ok(resp.GetStatus()))
-	suite.Equal(querypb.PrewarmTaskState_PrewarmTaskStateFailed, resp.GetState())
-	suite.EqualValues(100, resp.GetProgress())
-	suite.Contains(resp.GetErrorMessage(), "mock prewarm failure")
-}
-
-func (suite *ServiceSuite) TestPrewarmLoadMissingPartitionUsesDefaultLoadFields() {
-	mockey.PatchConvey("TestPrewarmLoadMissingPartitionUsesDefaultLoadFields", suite.T(), func() {
-		ctx := context.Background()
-		collectionID := int64(9013)
-		partitionID := int64(9014)
-		namespace := "tenant-a"
-		schema := &schemapb.CollectionSchema{
-			EnableNamespace: true,
-			Properties: []*commonpb.KeyValuePair{
-				{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-			},
-		}
-		resourceGroups := []string{"rg1", "rg2"}
-
-		var captured *querypb.LoadPartitionsRequest
-		mockey.Mock((*Server).broadcastAlterLoadConfigCollectionV2ForLoadPartitions).
-			To(func(s *Server, ctx context.Context, req *querypb.LoadPartitionsRequest) error {
-				// The hook outlives the caller's frame: req may be stack-allocated
-				// there, so keep a copy rather than the pointer.
-				captured = proto.Clone(req).(*querypb.LoadPartitionsRequest)
-				return nil
-			}).
-			Build()
-		mockey.Mock((*Server).waitPrewarmPartitionLoaded).Return(nil).Build()
-
-		err := suite.server.ensurePrewarmPartitionLoaded(ctx, &querypb.PrewarmRequest{
-			Schema:         schema,
-			Namespace:      &namespace,
-			CollectionID:   collectionID,
-			PartitionIDs:   []int64{partitionID},
-			Priority:       commonpb.LoadPriority_LOW,
-			ReplicaNumber:  3,
-			ResourceGroups: resourceGroups,
-		})
-
-		suite.NoError(err)
-		suite.Require().NotNil(captured)
-		suite.Equal(collectionID, captured.GetCollectionID())
-		suite.Equal([]int64{partitionID}, captured.GetPartitionIDs())
-		suite.Empty(captured.GetFieldIndexID())
-		suite.Empty(captured.GetLoadFields())
-		suite.Equal(commonpb.LoadPriority_LOW, captured.GetPriority())
-		suite.EqualValues(3, captured.GetReplicaNumber())
-		suite.Equal(resourceGroups, captured.GetResourceGroups())
-		suite.True(captured.GetForceSyncWarmup())
-	})
-}
-
 func (suite *ServiceSuite) TearDownTest() {
 	suite.server.qviewsRuntime.stop()
-	suite.targetObserver.Stop()
-	suite.collectionObserver.Stop()
-	assign.ResetGlobalAssignPolicyFactoryForTest()
-}
-
-func TestPrewarmRequestDoesNotExposeFieldMetadata(t *testing.T) {
-	prewarm := querypb.File_query_coord_proto.Messages().ByName(protoreflect.Name("PrewarmRequest"))
-	require.NotNil(t, prewarm)
-	assert.Nil(t, prewarm.Fields().ByName(protoreflect.Name("field_indexID")))
-	assert.Nil(t, prewarm.Fields().ByName(protoreflect.Name("load_fields")))
-}
-
-func TestValidatePrewarmRequest(t *testing.T) {
-	namespace := "tenant-a"
-	partitionModeSchema := &schemapb.CollectionSchema{
-		EnableNamespace: true,
-		Properties: []*commonpb.KeyValuePair{
-			{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-		},
-	}
-
-	t.Run("valid partition namespace", func(t *testing.T) {
-		err := validatePrewarmRequest(&querypb.PrewarmRequest{
-			Schema:       partitionModeSchema,
-			Namespace:    &namespace,
-			PartitionIDs: []int64{10},
-		})
-		assert.NoError(t, err)
-	})
-
-	t.Run("schema required", func(t *testing.T) {
-		err := validatePrewarmRequest(&querypb.PrewarmRequest{
-			Namespace:    &namespace,
-			PartitionIDs: []int64{10},
-		})
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
-	t.Run("namespace required when enabled", func(t *testing.T) {
-		err := validatePrewarmRequest(&querypb.PrewarmRequest{
-			Schema:       partitionModeSchema,
-			PartitionIDs: []int64{10},
-		})
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
-	t.Run("only partition mode supported", func(t *testing.T) {
-		err := validatePrewarmRequest(&querypb.PrewarmRequest{
-			Schema: &schemapb.CollectionSchema{
-				EnableNamespace: true,
-				Properties: []*commonpb.KeyValuePair{
-					{Key: common.NamespaceModeKey, Value: common.NamespaceModePartitionKey},
-				},
-			},
-			Namespace:    &namespace,
-			PartitionIDs: []int64{10},
-		})
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
-	t.Run("single partition required", func(t *testing.T) {
-		err := validatePrewarmRequest(&querypb.PrewarmRequest{
-			Schema:       partitionModeSchema,
-			Namespace:    &namespace,
-			PartitionIDs: []int64{10, 11},
-		})
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
 }
 
 func TestService(t *testing.T) {

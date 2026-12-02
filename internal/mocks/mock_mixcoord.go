@@ -3220,65 +3220,6 @@ func (_c *MixCoord_DescribeNamespace_Call) RunAndReturn(run func(context.Context
 	return _c
 }
 
-// DescribePrewarmTask provides a mock function with given fields: _a0, _a1
-func (_m *MixCoord) DescribePrewarmTask(_a0 context.Context, _a1 *querypb.DescribePrewarmTaskRequest) (*querypb.DescribePrewarmTaskResponse, error) {
-	ret := _m.Called(_a0, _a1)
-
-	if len(ret) == 0 {
-		panic("no return value specified for DescribePrewarmTask")
-	}
-
-	var r0 *querypb.DescribePrewarmTaskResponse
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, *querypb.DescribePrewarmTaskRequest) (*querypb.DescribePrewarmTaskResponse, error)); ok {
-		return rf(_a0, _a1)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, *querypb.DescribePrewarmTaskRequest) *querypb.DescribePrewarmTaskResponse); ok {
-		r0 = rf(_a0, _a1)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(*querypb.DescribePrewarmTaskResponse)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, *querypb.DescribePrewarmTaskRequest) error); ok {
-		r1 = rf(_a0, _a1)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MixCoord_DescribePrewarmTask_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DescribePrewarmTask'
-type MixCoord_DescribePrewarmTask_Call struct {
-	*mock.Call
-}
-
-// DescribePrewarmTask is a helper method to define mock.On call
-//   - _a0 context.Context
-//   - _a1 *querypb.DescribePrewarmTaskRequest
-func (_e *MixCoord_Expecter) DescribePrewarmTask(_a0 interface{}, _a1 interface{}) *MixCoord_DescribePrewarmTask_Call {
-	return &MixCoord_DescribePrewarmTask_Call{Call: _e.mock.On("DescribePrewarmTask", _a0, _a1)}
-}
-
-func (_c *MixCoord_DescribePrewarmTask_Call) Run(run func(_a0 context.Context, _a1 *querypb.DescribePrewarmTaskRequest)) *MixCoord_DescribePrewarmTask_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*querypb.DescribePrewarmTaskRequest))
-	})
-	return _c
-}
-
-func (_c *MixCoord_DescribePrewarmTask_Call) Return(_a0 *querypb.DescribePrewarmTaskResponse, _a1 error) *MixCoord_DescribePrewarmTask_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MixCoord_DescribePrewarmTask_Call) RunAndReturn(run func(context.Context, *querypb.DescribePrewarmTaskRequest) (*querypb.DescribePrewarmTaskResponse, error)) *MixCoord_DescribePrewarmTask_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // DescribeResourceGroup provides a mock function with given fields: _a0, _a1
 func (_m *MixCoord) DescribeResourceGroup(_a0 context.Context, _a1 *querypb.DescribeResourceGroupRequest) (*querypb.DescribeResourceGroupResponse, error) {
 	ret := _m.Called(_a0, _a1)
@@ -6468,9 +6409,74 @@ func (_c *MixCoord_GetQueryViewLoadInfo_Call) RunAndReturn(run func(context.Cont
 	return _c
 }
 
-// GetQueryViewSegmentLoadInfos is patched with mockey by QueryView tests.
-func (_m *MixCoord) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID int64, segmentIDs []int64) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
-	panic("patch GetQueryViewSegmentLoadInfos with mockey")
+// GetQueryViewSegmentLoadInfos provides a mock function with given fields: ctx, collectionID, segmentIDs, indexMode
+func (_m *MixCoord) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID int64, segmentIDs []int64, indexMode types.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
+	ret := _m.Called(ctx, collectionID, segmentIDs, indexMode)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetQueryViewSegmentLoadInfos")
+	}
+
+	var r0 []*querypb.QueryViewSegmentLoadInfoResult
+	var r1 []*indexpb.IndexInfo
+	var r2 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64, []int64, types.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error)); ok {
+		return rf(ctx, collectionID, segmentIDs, indexMode)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, int64, []int64, types.QueryViewIndexMode) []*querypb.QueryViewSegmentLoadInfoResult); ok {
+		r0 = rf(ctx, collectionID, segmentIDs, indexMode)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]*querypb.QueryViewSegmentLoadInfoResult)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, int64, []int64, types.QueryViewIndexMode) []*indexpb.IndexInfo); ok {
+		r1 = rf(ctx, collectionID, segmentIDs, indexMode)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).([]*indexpb.IndexInfo)
+		}
+	}
+
+	if rf, ok := ret.Get(2).(func(context.Context, int64, []int64, types.QueryViewIndexMode) error); ok {
+		r2 = rf(ctx, collectionID, segmentIDs, indexMode)
+	} else {
+		r2 = ret.Error(2)
+	}
+
+	return r0, r1, r2
+}
+
+// MixCoord_GetQueryViewSegmentLoadInfos_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetQueryViewSegmentLoadInfos'
+type MixCoord_GetQueryViewSegmentLoadInfos_Call struct {
+	*mock.Call
+}
+
+// GetQueryViewSegmentLoadInfos is a helper method to define mock.On call
+//   - ctx context.Context
+//   - collectionID int64
+//   - segmentIDs []int64
+//   - indexMode types.QueryViewIndexMode
+func (_e *MixCoord_Expecter) GetQueryViewSegmentLoadInfos(ctx interface{}, collectionID interface{}, segmentIDs interface{}, indexMode interface{}) *MixCoord_GetQueryViewSegmentLoadInfos_Call {
+	return &MixCoord_GetQueryViewSegmentLoadInfos_Call{Call: _e.mock.On("GetQueryViewSegmentLoadInfos", ctx, collectionID, segmentIDs, indexMode)}
+}
+
+func (_c *MixCoord_GetQueryViewSegmentLoadInfos_Call) Run(run func(ctx context.Context, collectionID int64, segmentIDs []int64, indexMode types.QueryViewIndexMode)) *MixCoord_GetQueryViewSegmentLoadInfos_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64), args[2].([]int64), args[3].(types.QueryViewIndexMode))
+	})
+	return _c
+}
+
+func (_c *MixCoord_GetQueryViewSegmentLoadInfos_Call) Return(_a0 []*querypb.QueryViewSegmentLoadInfoResult, _a1 []*indexpb.IndexInfo, _a2 error) *MixCoord_GetQueryViewSegmentLoadInfos_Call {
+	_c.Call.Return(_a0, _a1, _a2)
+	return _c
+}
+
+func (_c *MixCoord_GetQueryViewSegmentLoadInfos_Call) RunAndReturn(run func(context.Context, int64, []int64, types.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error)) *MixCoord_GetQueryViewSegmentLoadInfos_Call {
+	_c.Call.Return(run)
+	return _c
 }
 
 // GetQuotaMetrics provides a mock function with given fields: _a0, _a1
@@ -9663,65 +9669,6 @@ func (_c *MixCoord_PinSnapshotData_Call) Return(_a0 *datapb.PinSnapshotDataRespo
 }
 
 func (_c *MixCoord_PinSnapshotData_Call) RunAndReturn(run func(context.Context, *datapb.PinSnapshotDataRequest) (*datapb.PinSnapshotDataResponse, error)) *MixCoord_PinSnapshotData_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// Prewarm provides a mock function with given fields: _a0, _a1
-func (_m *MixCoord) Prewarm(_a0 context.Context, _a1 *querypb.PrewarmRequest) (*querypb.PrewarmResponse, error) {
-	ret := _m.Called(_a0, _a1)
-
-	if len(ret) == 0 {
-		panic("no return value specified for Prewarm")
-	}
-
-	var r0 *querypb.PrewarmResponse
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, *querypb.PrewarmRequest) (*querypb.PrewarmResponse, error)); ok {
-		return rf(_a0, _a1)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, *querypb.PrewarmRequest) *querypb.PrewarmResponse); ok {
-		r0 = rf(_a0, _a1)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(*querypb.PrewarmResponse)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, *querypb.PrewarmRequest) error); ok {
-		r1 = rf(_a0, _a1)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MixCoord_Prewarm_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Prewarm'
-type MixCoord_Prewarm_Call struct {
-	*mock.Call
-}
-
-// Prewarm is a helper method to define mock.On call
-//   - _a0 context.Context
-//   - _a1 *querypb.PrewarmRequest
-func (_e *MixCoord_Expecter) Prewarm(_a0 interface{}, _a1 interface{}) *MixCoord_Prewarm_Call {
-	return &MixCoord_Prewarm_Call{Call: _e.mock.On("Prewarm", _a0, _a1)}
-}
-
-func (_c *MixCoord_Prewarm_Call) Run(run func(_a0 context.Context, _a1 *querypb.PrewarmRequest)) *MixCoord_Prewarm_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*querypb.PrewarmRequest))
-	})
-	return _c
-}
-
-func (_c *MixCoord_Prewarm_Call) Return(_a0 *querypb.PrewarmResponse, _a1 error) *MixCoord_Prewarm_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MixCoord_Prewarm_Call) RunAndReturn(run func(context.Context, *querypb.PrewarmRequest) (*querypb.PrewarmResponse, error)) *MixCoord_Prewarm_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -107,7 +107,8 @@ class VirtualPKChunkedColumn : public ChunkedColumnInterface {
 
     void
     PrefetchChunks(milvus::OpContext* op_ctx,
-                   const std::vector<int64_t>& chunk_ids) const override {
+                   const std::vector<int64_t>& chunk_ids,
+                   bool = false) const override {
         // No-op - no data to prefetch
     }
 
@@ -294,15 +295,6 @@ class VirtualPKChunkedColumn : public ChunkedColumnInterface {
     int64_t
     GetTruncatedSegmentID() const {
         return truncated_segment_id_;
-    }
-
- protected:
-    std::optional<DataType>
-    GetDefaultScanDataType() const override {
-        // The system-injected __virtual_pk__ field is always INT64. External
-        // collections with a user-defined VARCHAR primary key load that field
-        // through the regular string column implementation instead.
-        return DataType::INT64;
     }
 
  private:

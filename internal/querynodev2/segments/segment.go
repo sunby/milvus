@@ -526,20 +526,20 @@ func NewSegment(ctx context.Context,
 		mlog.Any("poolCapacity", pool.Cap()))
 	if _, err := pool.Submit(func() (any, error) {
 		workerStart = time.Now()
-		createPoolWait.Observe(workerStart.Sub(submitTime), stage.Success)
 		logger.Info(ctx, "[xxx] create segment worker start",
 			mlog.Duration("queueWait", workerStart.Sub(submitTime)),
 			mlog.Duration("elapsed", workerStart.Sub(newSegmentStart)),
 			mlog.Any("poolRunning", pool.Running()),
 			mlog.Any("poolCapacity", pool.Cap()))
-
+		createPoolWait.Observe(workerStart.Sub(submitTime), stage.Success)
 		var err error
 		createCSegmentStart := time.Now()
 		csegment, err = collection.CreateCSegment(&segcore.CreateCSegmentRequest{
-			SegmentID:   loadInfo.GetSegmentID(),
-			SegmentType: segmentType,
-			IsSorted:    loadInfo.GetIsSorted(),
-			LoadInfo:    loadInfo,
+			SegmentID:    loadInfo.GetSegmentID(),
+			SegmentType:  segmentType,
+			IsSorted:     loadInfo.GetIsSorted(),
+			LoadInfo:     loadInfo,
+			LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
 		})
 		createCSegmentDuration = time.Since(createCSegmentStart)
 		if err != nil {
@@ -1196,7 +1196,7 @@ func (s *LocalSegment) LoadFieldData(ctx context.Context, fieldID int64, rowCoun
 		return err
 	}
 	mmapEnabled := isDataMmapEnable(fieldSchema)
-	fieldWarmupPolicy := getLoadFieldWarmupPolicy(s.LoadInfo(), fieldSchema)
+	fieldWarmupPolicy := getFieldWarmupPolicy(fieldSchema)
 
 	req := &segcore.LoadFieldDataRequest{
 		Fields: []segcore.LoadFieldDataInfo{{
@@ -1322,6 +1322,7 @@ func (s *LocalSegment) syncFieldJSONStatsFromLoadInfo(ctx context.Context, loadI
 	}
 
 	statsResult := packed.NewStatsResolverFromLoadInfo(loadInfo).
+		WithLoadManifest(ctx).
 		WithManifestReadOrigin(packed.ManifestReadPostSync).TextAndJSONIndexStatsWithBasePaths()
 	jsonKeyStats := statsResult.JSONKeyStats
 	if statsResult.Err() != nil {
@@ -1374,63 +1375,6 @@ func (s *LocalSegment) Load(ctx context.Context) error {
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.SyncJSONStats = time.Since(startedAt)
 	}
-	return nil
-}
-
-func (s *LocalSegment) Prewarm(ctx context.Context, fieldIDs []int64) error {
-	if !s.ptrLock.PinIfNotReleased() {
-		return merr.WrapErrSegmentNotLoaded(s.ID(), "segment released during prewarm")
-	}
-	defer s.ptrLock.Unpin()
-
-	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, fmt.Sprintf("PrewarmSegment-%d", s.ID()))
-	defer sp.End()
-
-	logger := mlog.With(
-		mlog.FieldCollectionID(s.Collection()),
-		mlog.FieldPartitionID(s.Partition()),
-		mlog.FieldSegmentID(s.ID()),
-		mlog.Int64s("fieldIDs", fieldIDs),
-	)
-	logger.Info(ctx, "start prewarming segment")
-
-	var fieldIDsPtr *C.int64_t
-	if len(fieldIDs) > 0 {
-		fieldIDsPtr = (*C.int64_t)(unsafe.Pointer(&fieldIDs[0]))
-	}
-
-	guard := segcore.NewCancellationGuard(ctx)
-	defer guard.Close()
-
-	var status C.CStatus
-	_, _ = GetWarmupPool().Submit(func() (any, error) {
-		start := time.Now()
-		defer func() {
-			metrics.QueryNodeCGOCallLatency.WithLabelValues(
-				paramtable.GetStringNodeID(),
-				"PrewarmSegment",
-				"Sync",
-			).Observe(float64(time.Since(start).Milliseconds()))
-		}()
-		traceCtx := ParseCTraceContext(ctx)
-		status = C.PrewarmSegment(
-			traceCtx.ctx,
-			s.ptr,
-			fieldIDsPtr,
-			C.int64_t(len(fieldIDs)),
-			(C.CLoadCancellationSource)(guard.Source()),
-		)
-		return nil, nil
-	}).Await()
-
-	if err := HandleCStatus(ctx, &status, "PrewarmSegment failed",
-		mlog.FieldCollectionID(s.Collection()),
-		mlog.FieldPartitionID(s.Partition()),
-		mlog.FieldSegmentID(s.ID())); err != nil {
-		return err
-	}
-
-	logger.Info(ctx, "prewarm segment done")
 	return nil
 }
 

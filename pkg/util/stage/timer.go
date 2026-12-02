@@ -58,7 +58,8 @@ func Outcome(err error) Result {
 	if errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded {
 		return Timeout
 	}
-	if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
+	if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled ||
+		errors.Is(err, merr.ErrRequestCanceled) || errors.Is(err, merr.ErrSegcoreFollyCancel) {
 		return Canceled
 	}
 	// Remote errors reconstructed from Status retain these numeric codes but

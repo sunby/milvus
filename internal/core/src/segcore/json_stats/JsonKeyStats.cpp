@@ -81,7 +81,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/storagev2translator/AsyncChunkReader.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "segcore/Utils.h"
 #include "segcore/default_fs.h"
 #include "segcore/json_stats/BsonInvertedIndexTranslator.h"
@@ -216,7 +216,7 @@ PrefetchStatsColumn(OpContext* ctx,
     // Release each pin before requesting the next cell so a projection need
     // not fit in cache as a unit.
     for (int64_t cell = 0; cell < count && !PrefetchCanceled(ctx); ++cell) {
-        column->PrefetchChunks(ctx, {cell});
+        column->PrefetchChunks(ctx, {cell}, /*speculative=*/true);
     }
 }
 
@@ -2494,7 +2494,7 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
                    OpContext* op_ctx) {
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
-            segcore::storagev2translator::StorageV2AsyncLoadEnabled());
+            milvus::storage::LoadAsyncReadEnabled());
     index::IndexLoadContext preparation_ctx(
         op_ctx, GetValueFromConfig<int32_t>(config, LOAD_PRIORITY).value_or(0));
     auto* context = &preparation_ctx.ctx;

@@ -291,6 +291,7 @@ func newCStorageConfig(storageConfig *indexpb.StorageConfig) (C.CStorageConfig, 
 		talon_enabled_stages:            C.uint32_t(storageConfig.GetTalonEnabledStages()),
 		talon_small_read_threshold:      C.uint32_t(storageConfig.GetTalonSmallReadThreshold()),
 		talon_coordinator:               C.CString(storageConfig.GetTalonCoordinator()),
+		talon_namespace:                 C.CString(storageConfig.GetTalonNamespace()),
 		talon_block_size:                C.uint32_t(storageConfig.GetTalonBlockSize()),
 		talon_max_idle_per_addr:         C.uint32_t(storageConfig.GetTalonMaxIdlePerAddr()),
 		talon_enable_for_external_table: C.bool(storageConfig.GetTalonEnableForExternalTable()),
@@ -310,6 +311,7 @@ func newCStorageConfig(storageConfig *indexpb.StorageConfig) (C.CStorageConfig, 
 		C.free(unsafe.Pointer(cStorageConfig.gcp_credential_json))
 		C.free(unsafe.Pointer(cStorageConfig.tls_min_version))
 		C.free(unsafe.Pointer(cStorageConfig.talon_coordinator))
+		C.free(unsafe.Pointer(cStorageConfig.talon_namespace))
 	}
 }
 
@@ -441,10 +443,11 @@ func GetManifestHandleWithExtfs(
 	extfs ExternalSpecContext,
 	talonStages ...uint32,
 ) (loonManifestHandle *C.LoonManifest, err error) {
-	return getManifestHandleWithTiming(manifestPath, storageConfig, extfs, nil, talonStages...)
+	return getManifestHandle(context.Background(), manifestPath, storageConfig, extfs, nil, talonStages...)
 }
 
-func getManifestHandleWithTiming(
+func getManifestHandle(
+	ctx context.Context,
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
 	extfs ExternalSpecContext,
@@ -457,7 +460,7 @@ func getManifestHandleWithTiming(
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to parse manifest path")
 	}
-	mlog.Debug(context.TODO(), "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", manifest.BasePath), mlog.Int64("version", manifest.ManifestVersion))
+	mlog.Debug(ctx, "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", manifest.BasePath), mlog.Int64("version", manifest.ManifestVersion))
 
 	propertiesTimer := manifestProperties.Begin()
 	propertiesStartedAt := time.Now()
@@ -473,7 +476,7 @@ func getManifestHandleWithTiming(
 	if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
 		return nil, merr.Wrap(err, "inject extfs")
 	}
-	return openManifest(manifest, cProperties, timing)
+	return openManifest(ctx, manifest, cProperties, timing)
 }
 
 // Ensure FFIPackedReader implements array.RecordReader interface

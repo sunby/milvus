@@ -531,6 +531,18 @@ func (suite *ServiceSuite) TestWatchDmChannels_Failed() {
 	err = merr.CheckRPCCall(status, err)
 	suite.ErrorIs(err, merr.ErrIndexNotFound)
 
+	// empty index on a collection with no vector field is not an error:
+	// such a collection has nothing that needs an index
+	noVectorReq := proto.Clone(req).(*querypb.WatchDmChannelsRequest)
+	noVectorReq.Schema = proto.Clone(schema).(*schemapb.CollectionSchema)
+	noVectorReq.Schema.Fields = lo.Filter(noVectorReq.Schema.Fields, func(f *schemapb.FieldSchema, _ int) bool {
+		return !typeutil.IsVectorType(f.GetDataType())
+	})
+	noVectorReq.Infos[0].ChannelName = suite.vchannel + "_no_vector"
+	status, err = suite.node.WatchDmChannels(ctx, noVectorReq)
+	err = merr.CheckRPCCall(status, err)
+	suite.NotErrorIs(err, merr.ErrIndexNotFound)
+
 	// node not healthy
 	suite.node.UpdateStateCode(commonpb.StateCode_Abnormal)
 	status, err = suite.node.WatchDmChannels(ctx, req)
@@ -1111,42 +1123,6 @@ func (suite *ServiceSuite) TestLoadSegments_Failed() {
 	status, err = suite.node.LoadSegments(ctx, req)
 	suite.NoError(err)
 	suite.ErrorIs(merr.Error(status), merr.ErrServiceNotReady)
-}
-
-func TestPrewarmSegments(t *testing.T) {
-	paramtable.Init()
-
-	ctx := context.Background()
-	node := NewQueryNode(ctx, nil)
-	defer node.cancel()
-	node.UpdateStateCode(commonpb.StateCode_Healthy)
-
-	segmentManager := segments.NewMockSegmentManager(t)
-	node.manager = &segments.Manager{Segment: segmentManager}
-
-	segment := segments.NewMockSegment(t)
-	segment.EXPECT().Prewarm(mock.Anything, []int64(nil)).Return(nil).Once()
-
-	segmentManager.EXPECT().
-		GetAndPin([]int64{11, 12}, mock.Anything, mock.Anything, mock.Anything).
-		Return([]segments.Segment{segment}, nil).
-		Once()
-	segmentManager.EXPECT().
-		Unpin(mock.MatchedBy(func(pinned []segments.Segment) bool {
-			return len(pinned) == 1 && pinned[0] == segment
-		})).
-		Once()
-
-	status, err := node.Prewarm(ctx, &querypb.PrewarmRequest{
-		CollectionID: 111,
-		PartitionIDs: []int64{
-			222,
-		},
-		SegmentIDs: []int64{11, 12},
-	})
-
-	assert.NoError(t, err)
-	assert.Equal(t, commonpb.ErrorCode_Success, status.GetErrorCode())
 }
 
 func (suite *ServiceSuite) TestLoadSegments_Transfer() {

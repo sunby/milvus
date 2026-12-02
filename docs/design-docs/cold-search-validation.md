@@ -1,5 +1,9 @@
 # Cold Search validation — 2026-09-14 to 2026-09-15
 
+> Historical fork validation. The results below apply only to the revisions
+> named here, not to the consolidated master metrics PR. Current validation
+> is reported in that PR; no historical performance number is a result for it.
+
 Implementation branch: `codex/cold-search-observability`.
 Initial validation base: `66bff8f29ad063494dc8d801483254e89a2d1103` (source tree
 matches `86b1671569e7bafc28cd3803bf6d4c15c742f439`). Before PR submission, rebased

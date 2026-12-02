@@ -17,7 +17,6 @@
 package nodescheduler
 
 import (
-	"context"
 	"sort"
 	"sync"
 	"time"
@@ -276,12 +275,12 @@ func (s *nodeScheduler) reportStats() {
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
+			s.metrics.refreshNodeID()
 			snapshot := s.stats.snapshotAndReset()
 			for _, task := range snapshot.tasks {
 				mlog.Info(
-					context.TODO(), "[SN recovery] node scheduler stats",
+					s.ctx, "node scheduler stats",
 					mlog.String("phase", "node_scheduler"),
-					mlog.Stringer("lane", s.lane),
 					mlog.String("taskType", task.taskType),
 					mlog.Int("capacity", snapshot.capacity),
 					mlog.Int64("totalQueued", snapshot.totalQueued),

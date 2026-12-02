@@ -109,8 +109,7 @@ file reads, deserialization, path resolution and any SDK retries performed by
 the call. The existing FFI does not expose those internal boundaries or cache
 hit/miss, byte and 503/retry counters. These metrics cannot separate them or
 attribute the entire call to S3. All instrumentation stays in Milvus and uses
-the unchanged dependency ABI. No new production locks or per-object labels are
-added.
+the unchanged dependency ABI. Storage locking and paths are unchanged; labels do not contain object IDs.
 
 ## Queries
 

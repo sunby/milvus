@@ -85,7 +85,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 	resp := streaming.WAL().AppendMessagesWithOptions(ctx, msgs, streaming.AppendOption{
 		IdempotencyKey: it.idempotencyKey,
 	})
-	appendErr := resp.UnwrapFirstError()
+	appendErr := unwrapStreamingMutationError(resp, msgs)
 	observeProxyInsertStage(proxyInsertStageExecuteWALAppend, stageStart, appendErr)
 	invalidateMismatchedWriteSchema(ctx, it.GetMetaCache(), collID, resp)
 	if appendErr != nil {

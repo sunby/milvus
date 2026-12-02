@@ -139,6 +139,8 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 	observeProduceInternalStage(p.opts.PChannel, messageType, produceInternalStageLifetimeGuard, stageStart)
 	defer p.lifetime.Done()
 
+	// Transport failures retry this same message. Only the server's business
+	// error decides whether the caller may replay a transaction with a new ID.
 	for {
 		// get producer.
 		stageStart = time.Now()
@@ -191,6 +193,7 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 					return nil, errors.Mark(err, errs.ErrCanceledOrDeadlineExceed)
 				}
 				observeProduceInternalStage(p.opts.PChannel, messageType, produceInternalStageWaitRateLimitAvailable, stageStart)
+				continue // Admission rejection did not reach WAL.
 			}
 		}
 	}

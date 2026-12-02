@@ -47,16 +47,14 @@ var (
 	// and other operations (insert/delete/statistics/etc.)
 	// since in concurrent situation, there operation may block each other in high payload
 
-	sqp        atomic.Pointer[conc.Pool[any]]
-	sqOnce     sync.Once
-	chainPool  atomic.Pointer[conc.Pool[any]]
-	chainOnce  sync.Once
-	dp         atomic.Pointer[conc.Pool[any]]
-	dynOnce    sync.Once
-	loadPool   atomic.Pointer[conc.Pool[any]]
-	loadOnce   sync.Once
-	warmupPool atomic.Pointer[conc.Pool[any]]
-	warmupOnce sync.Once
+	sqp       atomic.Pointer[conc.Pool[any]]
+	sqOnce    sync.Once
+	chainPool atomic.Pointer[conc.Pool[any]]
+	chainOnce sync.Once
+	dp        atomic.Pointer[conc.Pool[any]]
+	dynOnce   sync.Once
+	loadPool  atomic.Pointer[conc.Pool[any]]
+	loadOnce  sync.Once
 
 	// mutatePool serves the online write CGO path (segment Insert/Delete).
 	// It is isolated from the load/management work on DynamicPool so that a
@@ -80,7 +78,6 @@ var (
 	cgoTagChain   = C.CString("CGO_CHAIN")
 	cgoTagLoad    = C.CString("CGO_LOAD")
 	cgoTagDynamic = C.CString("CGO_DYN")
-	cgoTagWarmup  = C.CString("CGO_WARMUP")
 	cgoTagMutate  = C.CString("CGO_MUTATE")
 )
 
@@ -193,27 +190,6 @@ func initLoadPool() {
 	})
 }
 
-func initWarmupPool() {
-	warmupOnce.Do(func() {
-		pt := paramtable.Get()
-		poolSize := hardware.GetCPUNum() * pt.CommonCfg.LowPriorityThreadCoreCoefficient.GetAsInt()
-		pool := conc.NewPool[any](
-			poolSize,
-			conc.WithPreAlloc(false),
-			conc.WithDisablePurge(false),
-			conc.WithPreHandler(func() {
-				runtime.LockOSThread()
-				C.SetThreadName(cgoTagWarmup)
-			}),
-			conc.WithNonBlocking(false),
-		)
-
-		warmupPool.Store(pool)
-		pt.Watch(pt.CommonCfg.LowPriorityThreadCoreCoefficient.Key, config.NewHandler("qn.warmpool.lowpriority", ResizeWarmupPool))
-		mlog.Info(context.TODO(), "init warmupPool done", mlog.Int("size", poolSize))
-	})
-}
-
 func mutatePoolSize() int {
 	size := hardware.GetCPUNum() * paramtable.Get().QueryNodeCfg.MutatePoolSizeFactor.GetAsInt()
 	if size < 1 {
@@ -291,11 +267,6 @@ func GetLoadPool() *conc.Pool[any] {
 	return loadPool.Load()
 }
 
-func GetWarmupPool() *conc.Pool[any] {
-	initWarmupPool()
-	return warmupPool.Load()
-}
-
 func GetBFApplyPool() *conc.Pool[any] {
 	initBFApplyPool()
 	return bfPool.Load()
@@ -328,14 +299,6 @@ func ResizeLoadPool(evt *config.Event) {
 		pt := paramtable.Get()
 		newSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
 		resizePool(GetLoadPool(), newSize, "LoadPool")
-	}
-}
-
-func ResizeWarmupPool(evt *config.Event) {
-	if evt.HasUpdated {
-		pt := paramtable.Get()
-		newSize := hardware.GetCPUNum() * pt.CommonCfg.LowPriorityThreadCoreCoefficient.GetAsInt()
-		resizePool(GetWarmupPool(), newSize, "WarmupPool")
 	}
 }
 
@@ -382,7 +345,6 @@ func CollectPoolStats() []metrics.PoolStats {
 		{"ChainPool", GetChainPool()},
 		{"DynamicPool", GetDynamicPool()},
 		{"LoadPool", GetLoadPool()},
-		{"WarmupPool", GetWarmupPool()},
 		{"MutatePool", GetMutatePool()},
 		{"BFApplyPool", GetBFApplyPool()},
 		{"DeletePool", GetDeletePool()},

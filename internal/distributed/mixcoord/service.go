@@ -47,7 +47,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/tracer"
 	"github.com/milvus-io/milvus/pkg/v3/util"
-	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/netutil"
@@ -152,18 +151,7 @@ func (s *Server) init() error {
 
 	mlog.Info(s.ctx, "init params done..")
 
-	etcdCli, err := etcd.CreateEtcdClient(
-		etcdConfig.UseEmbedEtcd.GetAsBool(),
-		etcdConfig.EtcdEnableAuth.GetAsBool(),
-		etcdConfig.EtcdAuthUserName.GetValue(),
-		etcdConfig.EtcdAuthPassword.GetValue(),
-		etcdConfig.EtcdUseSSL.GetAsBool(),
-		etcdConfig.Endpoints.GetAsStrings(),
-		etcdConfig.EtcdTLSCert.GetValue(),
-		etcdConfig.EtcdTLSKey.GetValue(),
-		etcdConfig.EtcdTLSCACert.GetValue(),
-		etcdConfig.EtcdTLSMinVersion.GetValue(),
-		etcdConfig.ClientOptions()...)
+	etcdCli, err := etcdConfig.NewClientAtStartup(s.ctx)
 	if err != nil {
 		mlog.Warn(s.ctx, "MixCoord connect to etcd failed", mlog.Err(err))
 		return err
@@ -805,15 +793,6 @@ func (s *Server) LoadPartitions(ctx context.Context, req *querypb.LoadPartitions
 	return s.mixCoord.LoadPartitions(ctx, req)
 }
 
-// Prewarm ensures namespace partition data is loaded and prefetched in QueryCoord.
-func (s *Server) Prewarm(ctx context.Context, req *querypb.PrewarmRequest) (*querypb.PrewarmResponse, error) {
-	return s.mixCoord.Prewarm(ctx, req)
-}
-
-func (s *Server) DescribePrewarmTask(ctx context.Context, req *querypb.DescribePrewarmTaskRequest) (*querypb.DescribePrewarmTaskResponse, error) {
-	return s.mixCoord.DescribePrewarmTask(ctx, req)
-}
-
 // ReleasePartitions releases the data of the specified partition in QueryCoord.
 func (s *Server) ReleasePartitions(ctx context.Context, req *querypb.ReleasePartitionsRequest) (*commonpb.Status, error) {
 	return s.mixCoord.ReleasePartitions(ctx, req)
@@ -1311,4 +1290,8 @@ func (s *Server) GetStreamingNodeQueryViewResources(ctx context.Context, req *da
 
 func (s *Server) GetQueryViewSegmentLoadInfo(ctx context.Context, req *querypb.GetQueryViewSegmentLoadInfoRequest) (*querypb.GetQueryViewSegmentLoadInfoResponse, error) {
 	return s.mixCoord.GetQueryViewSegmentLoadInfo(ctx, req)
+}
+
+func (s *Server) GetDataViewRetention(ctx context.Context, req *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {
+	return s.mixCoord.GetDataViewRetention(ctx, req)
 }

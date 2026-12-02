@@ -20,7 +20,6 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
 // CollectionForPreparation overlays pending intent on an immutable cache
@@ -39,7 +38,7 @@ func (m *Meta) CollectionForPreparation(ctx context.Context, collection *Collect
 
 	prepared := *collection
 	prepared.Schema = schema
-	prepared.Properties = funcutil.KeyValuePair2Map(schema.GetProperties())
+	prepared.Properties = schema.GetProperties()
 	return &prepared, nil
 }
 

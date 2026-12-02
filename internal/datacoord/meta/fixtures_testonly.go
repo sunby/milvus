@@ -60,6 +60,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	componenttypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -1229,14 +1230,6 @@ func (s *MockMixCoord) LoadPartitions(ctx context.Context, req *querypb.LoadPart
 	panic("implement me")
 }
 
-func (s *MockMixCoord) Prewarm(ctx context.Context, req *querypb.PrewarmRequest) (*querypb.PrewarmResponse, error) {
-	panic("implement me")
-}
-
-func (s *MockMixCoord) DescribePrewarmTask(ctx context.Context, req *querypb.DescribePrewarmTaskRequest) (*querypb.DescribePrewarmTaskResponse, error) {
-	panic("implement me")
-}
-
 func (s *MockMixCoord) ReleasePartitions(ctx context.Context, req *querypb.ReleasePartitionsRequest) (*commonpb.Status, error) {
 	panic("implement me")
 }
@@ -1752,7 +1745,7 @@ func NewTestGroup() *model.SegmentChangeGroup {
 	}
 }
 
-func (*MockMixCoord) GetQueryViewSegmentLoadInfos(context.Context, int64, []int64) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
+func (*MockMixCoord) GetQueryViewSegmentLoadInfos(context.Context, int64, []int64, componenttypes.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
 	panic("patch GetQueryViewSegmentLoadInfos with mockey")
 }
 
@@ -1936,4 +1929,8 @@ func NewMetaWithDatabases(dbs ...*metacache.DatabaseInfo) *Meta {
 		metacachetest.Collections(m.MetaStore).PutDatabase(db)
 	}
 	return m
+}
+
+func (*MockMixCoord) GetDataViewRetention(context.Context, *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {
+	return nil, merr.Wrap(merr.ErrServiceUnimplemented, "GetDataViewRetention is not configured by this test")
 }

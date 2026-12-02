@@ -26,11 +26,9 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -93,38 +91,6 @@ func TestSchedulerMovesDelayedTaskToQueueTail(t *testing.T) {
 	require.NoError(t, first.Wait(context.Background()))
 	require.NoError(t, second.Wait(context.Background()))
 	assert.Equal(t, []string{"first-1", "second", "first-2"}, order)
-}
-
-func TestSchedulerStatsTrackDelayedAttempts(t *testing.T) {
-	scheduler := New(1)
-	defer scheduler.Close()
-
-	var attempts atomic.Int32
-	handle := scheduler.Submit(TaskFunc(func(context.Context) error {
-		if attempts.Add(1) == 1 {
-			return ErrDelay
-		}
-		return nil
-	}))
-	require.NoError(t, handle.Wait(context.Background()))
-
-	snapshot := scheduler.stats.snapshotAndReset()
-	assert.Equal(t, 1, snapshot.capacity)
-	require.Len(t, snapshot.tasks, 1)
-	stats := snapshot.tasks[0]
-	assert.Equal(t, int64(1), stats.submitted)
-	assert.Equal(t, int64(2), stats.started)
-	assert.Equal(t, int64(1), stats.delayed)
-	assert.Equal(t, int64(1), stats.completed)
-	assert.Zero(t, stats.failed)
-	assert.Zero(t, stats.canceled)
-	assert.Zero(t, stats.queued)
-	assert.Zero(t, stats.running)
-	assert.Equal(t, int64(2), stats.queueWaitCount)
-	assert.Equal(t, int64(2), stats.executeCount)
-
-	scheduler.resize(2)
-	assert.Equal(t, 2, scheduler.stats.snapshotAndReset().capacity)
 }
 
 func TestMarkDelayPreservesCause(t *testing.T) {
@@ -490,98 +456,6 @@ func TestConcurrencyFromRatio(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestSchedulerMetrics(t *testing.T) {
-	resetSchedulerMetrics()
-	t.Cleanup(resetSchedulerMetrics)
-
-	scheduler := New(1)
-	nodeID := paramtable.GetStringNodeID()
-	require.Equal(t, float64(1), testutil.ToFloat64(metrics.NodeSchedulerConcurrency.WithLabelValues(nodeID)))
-
-	blockerStarted := make(chan struct{})
-	releaseBlocker := make(chan struct{})
-	blocker := scheduler.Submit(&metricTask{
-		taskType: "blocker",
-		execute: func(context.Context) error {
-			close(blockerStarted)
-			<-releaseBlocker
-			return nil
-		},
-	})
-	<-blockerStarted
-
-	queued := scheduler.Submit(&metricTask{
-		taskType: "queued",
-		execute: func(context.Context) error {
-			return nil
-		},
-	})
-
-	require.Eventually(t, func() bool {
-		pending := testutil.ToFloat64(metrics.NodeSchedulerPendingTaskCount.WithLabelValues(nodeID, "queued"))
-		running := testutil.ToFloat64(metrics.NodeSchedulerRunningTaskCount.WithLabelValues(nodeID, "blocker"))
-		return pending == 1 && running == 1
-	}, time.Second, 10*time.Millisecond)
-
-	close(releaseBlocker)
-	require.NoError(t, blocker.Wait(context.Background()))
-	require.NoError(t, queued.Wait(context.Background()))
-
-	var retryAttempts atomic.Int32
-	retried := scheduler.Submit(&metricTask{
-		taskType: "retried",
-		execute: func(context.Context) error {
-			if retryAttempts.Add(1) == 1 {
-				return ErrDelay
-			}
-			return nil
-		},
-	})
-	require.NoError(t, retried.Wait(context.Background()))
-
-	failed := scheduler.Submit(&metricTask{
-		taskType: "failed",
-		execute: func(context.Context) error {
-			return errors.New("metric test failure")
-		},
-	})
-	require.NoError(t, failed.Wait(context.Background()))
-
-	cancelStarted := make(chan struct{})
-	canceled := scheduler.Submit(&metricTask{
-		taskType: "canceled",
-		execute: func(ctx context.Context) error {
-			close(cancelStarted)
-			<-ctx.Done()
-			return ctx.Err()
-		},
-	})
-	<-cancelStarted
-	canceled.Cancel()
-	require.NoError(t, canceled.Wait(context.Background()))
-
-	require.Equal(t, float64(1), testutil.ToFloat64(
-		metrics.NodeSchedulerTaskExecutionTotal.WithLabelValues(nodeID, "queued", metrics.SuccessLabel),
-	))
-	require.Equal(t, float64(1), testutil.ToFloat64(
-		metrics.NodeSchedulerTaskExecutionTotal.WithLabelValues(nodeID, "retried", metrics.RetryLabel),
-	))
-	require.Equal(t, float64(1), testutil.ToFloat64(
-		metrics.NodeSchedulerTaskExecutionTotal.WithLabelValues(nodeID, "retried", metrics.SuccessLabel),
-	))
-	require.Equal(t, float64(1), testutil.ToFloat64(
-		metrics.NodeSchedulerTaskExecutionTotal.WithLabelValues(nodeID, "failed", metrics.FailLabel),
-	))
-	require.Equal(t, float64(1), testutil.ToFloat64(
-		metrics.NodeSchedulerTaskExecutionTotal.WithLabelValues(nodeID, "canceled", metrics.CancelLabel),
-	))
-	require.Zero(t, testutil.ToFloat64(metrics.NodeSchedulerPendingTaskCount.WithLabelValues(nodeID, "queued")))
-	require.Zero(t, testutil.ToFloat64(metrics.NodeSchedulerRunningTaskCount.WithLabelValues(nodeID, "blocker")))
-
-	scheduler.Close()
-	require.Zero(t, testutil.ToFloat64(metrics.NodeSchedulerConcurrency.WithLabelValues(nodeID)))
-}
-
 func TestGlobalSchedulerLazyInitializationAndDynamicResize(t *testing.T) {
 	params := paramtable.Get()
 	ratioParam := &params.CommonCfg.NodeSchedulerMaxConcurrencyRatio
@@ -589,115 +463,41 @@ func TestGlobalSchedulerLazyInitializationAndDynamicResize(t *testing.T) {
 
 	first := Get()
 	assert.Same(t, first, Get())
-	lanes := first.(*laneSchedulers)
-	concurrencyIs := func(want int) func() bool {
-		return func() bool {
-			for _, scheduler := range lanes {
-				scheduler.mu.Lock()
-				concurrency := scheduler.concurrency
-				scheduler.mu.Unlock()
-				if concurrency != want {
-					return false
-				}
-			}
-			return true
-		}
-	}
+	scheduler := first.(*nodeScheduler)
 
 	cpu := hardware.GetCPUNum()
-	defaultConcurrency, _ := concurrencyFromRatio(cpu, ratioParam.GetAsFloat())
-	assert.Eventually(t, concurrencyIs(defaultConcurrency), time.Second, 10*time.Millisecond)
+	configuredConcurrency, ok := concurrencyFromRatio(cpu, ratioParam.GetAsFloat())
+	require.True(t, ok)
+	assert.Eventually(t, func() bool {
+		scheduler.mu.Lock()
+		defer scheduler.mu.Unlock()
+		return scheduler.concurrency == configuredConcurrency
+	}, time.Second, 10*time.Millisecond)
 
 	ratioForTwoWorkers := 2 / float64(cpu)
 	require.NoError(t, params.Save(ratioParam.Key, strconv.FormatFloat(ratioForTwoWorkers, 'g', -1, 64)))
-	assert.Eventually(t, concurrencyIs(2), time.Second, 10*time.Millisecond)
+	assert.Eventually(t, func() bool {
+		scheduler.mu.Lock()
+		defer scheduler.mu.Unlock()
+		return scheduler.concurrency == 2
+	}, time.Second, 10*time.Millisecond)
 
 	require.NoError(t, params.Save(ratioParam.Key, "0"))
 	time.Sleep(20 * time.Millisecond)
-	assert.True(t, concurrencyIs(2)())
+	scheduler.mu.Lock()
+	assert.Equal(t, 2, scheduler.concurrency)
+	scheduler.mu.Unlock()
 
 	require.NoError(t, params.Reset(ratioParam.Key))
-	assert.Eventually(t, concurrencyIs(defaultConcurrency), time.Second, 10*time.Millisecond)
+	assert.Eventually(t, func() bool {
+		scheduler.mu.Lock()
+		defer scheduler.mu.Unlock()
+		return scheduler.concurrency == configuredConcurrency
+	}, time.Second, 10*time.Millisecond)
 }
-
-func TestLaneOf(t *testing.T) {
-	assert.Equal(t, LaneDefault, LaneOf(TaskFunc(nil)))
-	assert.Equal(t, LaneControl, LaneOf(laneTask{lane: LaneControl}))
-	assert.Equal(t, LaneDefault, LaneOf(laneTask{lane: laneCount}), "an unknown lane runs in the default lane")
-}
-
-func TestControlLaneRunsWhileDefaultLaneIsFull(t *testing.T) {
-	scheduler := newLaneSchedulers(1)
-	defer scheduler.Close()
-
-	started := make(chan struct{})
-	release := make(chan struct{})
-	bulk := scheduler.Submit(TaskFunc(func(ctx context.Context) error {
-		close(started)
-		select {
-		case <-release:
-		case <-ctx.Done():
-		}
-		return nil
-	}))
-	<-started
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	require.NoError(t, scheduler.Submit(laneTask{lane: LaneControl}).Wait(ctx),
-		"a full default lane must not delay the control lane")
-
-	close(release)
-	require.NoError(t, bulk.Wait(context.Background()))
-}
-
-func TestLaneConcurrencyMetricTracksTotalCapacity(t *testing.T) {
-	nodeID := paramtable.GetStringNodeID()
-	gauge := metrics.NodeSchedulerConcurrency.WithLabelValues(nodeID)
-	baseline := testutil.ToFloat64(gauge)
-	scheduler := newLaneSchedulers(2)
-	t.Cleanup(scheduler.Close)
-	require.Equal(t, baseline+4, testutil.ToFloat64(gauge))
-	scheduler.resize(3)
-	require.Equal(t, baseline+6, testutil.ToFloat64(gauge))
-	scheduler[LaneDefault].Close()
-	require.Equal(t, baseline+3, testutil.ToFloat64(gauge))
-	scheduler[LaneDefault].Close()
-	require.Equal(t, baseline+3, testutil.ToFloat64(gauge))
-	scheduler.Close()
-	require.Equal(t, baseline, testutil.ToFloat64(gauge))
-}
-
-type laneTask struct{ lane Lane }
-
-func (laneTask) Execute(context.Context) error { return nil }
-
-func (t laneTask) SchedulerLane() Lane { return t.lane }
 
 type TaskFunc func(context.Context) error
 
 func (f TaskFunc) Execute(ctx context.Context) error {
 	return f(ctx)
-}
-
-type metricTask struct {
-	taskType string
-	execute  func(context.Context) error
-}
-
-func (t *metricTask) SchedulerTaskType() string {
-	return t.taskType
-}
-
-func (t *metricTask) Execute(ctx context.Context) error {
-	return t.execute(ctx)
-}
-
-func resetSchedulerMetrics() {
-	metrics.NodeSchedulerConcurrency.Reset()
-	metrics.NodeSchedulerPendingTaskCount.Reset()
-	metrics.NodeSchedulerRunningTaskCount.Reset()
-	metrics.NodeSchedulerTaskQueueDurationSeconds.Reset()
-	metrics.NodeSchedulerTaskExecutionDurationSeconds.Reset()
-	metrics.NodeSchedulerTaskExecutionTotal.Reset()
 }

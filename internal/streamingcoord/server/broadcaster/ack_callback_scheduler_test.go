@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -15,37 +16,18 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// configureTombstoneGCTest keeps the tombstone scheduler from collecting while
-// a test drives ACK callbacks.
-func configureTombstoneGCTest(t *testing.T) {
-	t.Helper()
-	paramtable.Init()
-	cfg := &paramtable.Get().StreamingCfg
-	for _, setting := range []struct {
-		param *paramtable.ParamItem
-		value string
-	}{
-		{&cfg.WALBroadcasterTombstoneMaxCount, "0"},
-		{&cfg.WALBroadcasterTombstoneMaxLifetime, "1h"},
-		{&cfg.WALBroadcasterTombstoneCheckInternal, "1h"},
-	} {
-		previous := setting.param.SwapTempValue(setting.value)
-		t.Cleanup(func() { setting.param.SwapTempValue(previous) })
-	}
-}
-
 func TestAckCallbackUnlocksAfterPersistenceBeforeGCHandoff(t *testing.T) {
-	configureTombstoneGCTest(t)
 	registry.ResetRegistration()
+	t.Cleanup(registry.ResetRegistration)
 	registerDropCollectionNoopCallbacks()
 	s := newAckCallbackScheduler(mlog.With())
 	rk := message.NewExclusiveCollectionNameResourceKey("db", "collection")
 	meta := mock_metastore.NewMockStreamingCoordCataLog(t)
 	meta.EXPECT().SaveBroadcastTask(mock.Anything, uint64(1), mock.Anything).
 		RunAndReturn(func(ctx context.Context, id uint64, task *streamingpb.BroadcastTask) error {
+			assert.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, task.GetState())
 			guards, err := s.rkLocker.FastLock(rk)
 			if err == nil {
 				guards.Unlock()
@@ -95,18 +77,26 @@ func TestAckCallbackUnlocksAfterPersistenceBeforeGCHandoff(t *testing.T) {
 }
 
 func TestAckCallbackCancellationDoesNotEnqueueTombstone(t *testing.T) {
-	for _, phase := range []string{"waiting_for_ack", "persisting_tombstone"} {
+	for _, phase := range []string{"waiting_for_ack", "retrying_callback", "persisting_tombstone"} {
 		t.Run(phase, func(t *testing.T) {
-			configureTombstoneGCTest(t)
 			registry.ResetRegistration()
-			registerDropCollectionNoopCallbacks()
+			t.Cleanup(registry.ResetRegistration)
 			s := newAckCallbackScheduler(mlog.With())
 			defer s.notifier.Cancel()
 			meta := mock_metastore.NewMockStreamingCoordCataLog(t)
 			bitmap := []byte{0}
-			if phase == "waiting_for_ack" {
+			switch phase {
+			case "waiting_for_ack":
+				registerDropCollectionNoopCallbacks()
 				s.notifier.Cancel()
-			} else {
+			case "retrying_callback":
+				bitmap[0] = 1
+				registry.RegisterDropCollectionV1AckCallback(func(ctx context.Context, _ message.BroadcastResultDropCollectionMessageV1) error {
+					s.notifier.Cancel()
+					return ctx.Err()
+				})
+			case "persisting_tombstone":
+				registerDropCollectionNoopCallbacks()
 				bitmap[0] = 1
 				meta.EXPECT().SaveBroadcastTask(mock.Anything, uint64(1), mock.Anything).
 					RunAndReturn(func(ctx context.Context, id uint64, task *streamingpb.BroadcastTask) error {

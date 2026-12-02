@@ -321,7 +321,9 @@ class BlockingColumn final : public TestMetricsColumn {
         : TestMetricsColumn(std::move(column), {}), gate_(std::move(gate)) {
     }
     void
-    PrefetchChunks(OpContext*, const std::vector<int64_t>&) const override {
+    PrefetchChunks(OpContext*,
+                   const std::vector<int64_t>&,
+                   bool) const override {
         entered.set_value();
         gate_.wait();
     }

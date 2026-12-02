@@ -61,6 +61,7 @@ type CreateCSegmentRequest struct {
 	SegmentType       SegmentType
 	IsSorted          bool
 	LoadInfo          *querypb.SegmentLoadInfo
+	LoadManifest      *packed.LoadManifest
 	LoadFields        []int64 // independent sealed load scope; never mutates CCollection
 	FieldHints        []int64 // explicit preloads within the bound scope; empty means none
 	ExplicitLoadScope bool    // QN scope distinguishes empty from legacy all-fields
@@ -86,7 +87,7 @@ func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
 	var createTimer stage.Timer
 	if req.LoadInfo != nil {
 		convertTimer := segmentConvert.Begin()
-		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, packed.ManifestReadCreate)
+		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, req.LoadManifest, packed.ManifestReadCreate)
 		convertTimer.End(err)
 		if err != nil {
 			return nil, merr.Wrap(err, "failed to convert segment load info")
@@ -105,7 +106,7 @@ func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
 		}
 		createTimer = segmentCgoCreate.Begin()
 		if req.ExplicitLoadScope && req.SegmentType == SegmentTypeSealed {
-			status = C.NewSealedSegmentWithCollection(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), fields, C.int64_t(len(req.LoadFields)))
+			status = C.NewSealedSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), fields, C.int64_t(len(req.LoadFields)), req.LoadManifest.Native())
 		} else {
 			// Legacy load fields control preloading; they are not an immutable
 			// QueryView field selection. Preserve lazy loading and schema evolution.
@@ -430,7 +431,8 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 	defer runtime.KeepAlive(traceCtx)
 	defer runtime.KeepAlive(req)
 
-	segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, packed.ManifestReadReopen)
+	manifest := packed.LoadManifestFromContext(ctx, req.LoadInfo.GetManifestPath())
+	segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, manifest, packed.ManifestReadReopen)
 	if err != nil {
 		return merr.Wrap(err, "failed to convert reopen load info")
 	}
@@ -450,10 +452,10 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 	var future cgo.Future
 	if req.Collection != nil {
 		future = cgo.Async(ctx, func() cgo.CFuturePtr {
-			return (cgo.CFuturePtr)(C.AsyncReopenSealedSegmentWithCollection(
+			return (cgo.CFuturePtr)(C.AsyncReopenSealedSegmentWithManifest(
 				traceCtx.ctx, s.ptr, req.Collection.rawPointer(),
 				(*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)),
-				loadFields, C.int64_t(len(req.LoadFields)),
+				loadFields, C.int64_t(len(req.LoadFields)), manifest.Native(),
 			))
 		}, cgo.WithName("segment-reopen"))
 	} else {
@@ -495,10 +497,10 @@ func (s *cSegmentImpl) SetCommitTimestamp(ts uint64) error {
 // This function is needed because segcorepb.SegmentLoadInfo is a simplified version that doesn't
 // depend on data_coord.proto and excludes fields like start_position, delta_position, and level.
 func ConvertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo) (*segcorepb.SegmentLoadInfo, error) {
-	return convertToSegcoreSegmentLoadInfo(src, packed.ManifestReadOther)
+	return convertToSegcoreSegmentLoadInfo(src, nil, packed.ManifestReadOther)
 }
 
-func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
+func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
 	if src == nil {
 		return nil, nil
 	}
@@ -506,7 +508,7 @@ func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, origin packed
 	// Resolve text/json stats with basePaths.
 	// V2: stats come from src proto fields, basePaths computed from metadata + rootPath.
 	// V3: stats resolved from manifest (src proto fields are empty), basePaths from manifest paths.
-	textStats, jsonStats, textBasePaths, jsonBasePaths, err := resolveStatsWithBasePaths(src, origin)
+	textStats, jsonStats, textBasePaths, jsonBasePaths, err := resolveStatsWithBasePaths(src, manifest, origin)
 	if err != nil {
 		return nil, err
 	}
@@ -544,7 +546,7 @@ func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, origin packed
 // V3: stats resolved from manifest via StatsResolver, basePaths extracted from manifest paths.
 // A V3 manifest error does not fall back to V2 path construction because the
 // legacy prefixes are incompatible with manifest-backed stat files.
-func resolveStatsWithBasePaths(src *querypb.SegmentLoadInfo, origin packed.ManifestReadOrigin) (
+func resolveStatsWithBasePaths(src *querypb.SegmentLoadInfo, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (
 	map[int64]*datapb.TextIndexStats,
 	map[int64]*datapb.JsonKeyStats,
 	map[int64]string, // textBasePaths
@@ -556,7 +558,9 @@ func resolveStatsWithBasePaths(src *querypb.SegmentLoadInfo, origin packed.Manif
 
 	// For V3 (manifest-based): resolve stats from manifest if proto fields are empty.
 	if src.GetStorageVersion() == storage.StorageV3 {
-		result := packed.NewStatsResolverFromLoadInfo(src).WithManifestReadOrigin(origin).TextAndJSONIndexStatsWithBasePaths()
+		result := packed.NewStatsResolverFromLoadInfo(src).
+			WithManifest(manifest).
+			WithManifestReadOrigin(origin).TextAndJSONIndexStatsWithBasePaths()
 		if result.Err() != nil {
 			mlog.Warn(context.TODO(), "failed to resolve stats from manifest for segcore load info",
 				mlog.Int64("segmentID", src.GetSegmentID()),
@@ -742,6 +746,15 @@ func convertJSONKeyStats(src map[int64]*datapb.JsonKeyStats, basePaths map[int64
 			}
 			files = stripped
 		}
+		mlog.Info(context.TODO(), "convertJSONKeyStats",
+			mlog.Int64("fieldID", v.GetFieldID()),
+			mlog.Int64("buildID", v.GetBuildID()),
+			mlog.Int64("version", v.GetVersion()),
+			mlog.String("basePath", basePath),
+			mlog.Int("fileCount", len(files)),
+			mlog.Strings("files", files),
+		)
+
 		result[k] = &segcorepb.JsonKeyStats{
 			FieldID:                v.GetFieldID(),
 			Version:                v.GetVersion(),

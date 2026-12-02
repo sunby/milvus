@@ -80,6 +80,14 @@ class GroupChunkTranslator
     get_cells(milvus::OpContext* ctx,
               const std::vector<milvus::cachinglayer::cid_t>& cids) override;
 
+    // Borrow ctx/cids through completion; synchronous V2 I/O runs on HIGH/LOW.
+    folly::coro::Task<
+        std::vector<std::pair<milvus::cachinglayer::cid_t,
+                              std::unique_ptr<milvus::GroupChunk>>>>
+    get_cells_async(
+        milvus::OpContext* ctx,
+        const std::vector<milvus::cachinglayer::cid_t>& cids) override;
+
     folly::coro::Task<void>
     load_cells(OpContext* ctx,
                const std::vector<cachinglayer::cid_t>& cids,
@@ -112,10 +120,10 @@ class GroupChunkTranslator
  private:
     using CellResults = std::vector<
         std::pair<cachinglayer::cid_t, std::unique_ptr<GroupChunk>>>;
-    CellResults
+    folly::coro::Task<CellResults>
     load_impl(OpContext* ctx,
               const std::vector<cachinglayer::cid_t>& cids,
-              const Publish& publish,
+              Publish publish,
               bool speculative);
 
     // Load a single cell which may contain multiple row groups

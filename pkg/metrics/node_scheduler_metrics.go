@@ -34,7 +34,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: subsystemNodeScheduler,
 			Name:      "pending_task_count",
-			Help:      "Number of node scheduler tasks currently waiting in the queue",
+			Help:      "Number of node scheduler tasks waiting in the queue or retry backoff",
 		}, []string{nodeIDLabelName, TaskTypeLabel})
 
 	NodeSchedulerRunningTaskCount = prometheus.NewGaugeVec(
@@ -50,7 +50,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: subsystemNodeScheduler,
 			Name:      "task_queue_duration_seconds",
-			Help:      "Time a node scheduler task spends waiting in the queue before an execution attempt",
+			Help:      "Time in the queue or retry backoff until execution or cancellation",
 			Buckets:   prometheus.ExponentialBucketsRange(0.0001, 600, 24),
 		}, []string{nodeIDLabelName, TaskTypeLabel})
 

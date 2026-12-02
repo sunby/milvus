@@ -56,6 +56,10 @@ import (
 // the CollectionSource. It shares its slices and maps with RootCoord's
 // model, which RootCoord replaces rather than modifies: callers must not
 // modify any field, and copy one before handing it to code that may.
+// Schema.Fields, and the Fields of each Schema.StructArrayFields entry,
+// hold RootCoord's own field schemas (model.Field), shared with its
+// model and with other views: clone the schema (typeutil.Clone) before
+// modifying any field in it.
 type CollectionInfo struct {
 	ID     int64
 	Schema *schemapb.CollectionSchema
@@ -72,10 +76,9 @@ type CollectionInfo struct {
 	// partition may share it with a Dropping one; the live one wins.
 	PartitionIDsByName map[string]int64
 	VChannelNames      []string
-	Properties         map[string]string
-	// PropertyPairs holds Properties in RootCoord's order, as describe
-	// reports them.
-	PropertyPairs  []*commonpb.KeyValuePair
+	// Properties holds the collection properties in RootCoord's order,
+	// as describe reports them.
+	Properties     []*commonpb.KeyValuePair
 	DatabaseName   string
 	DatabaseID     int64
 	StartPositions []*commonpb.KeyDataPair
@@ -141,7 +144,10 @@ type MetaView interface {
 type MetaStore interface {
 	MetaView
 
-	// Segments — write (in-memory only)
+	// Segments — write (in-memory only). Each top-level SegmentInfo handed
+	// to PutSegment, LoadSegments or ApplySegments must not be visible to
+	// readers yet: the store may rewrite its fields in place. Its nested
+	// messages may be shared and are never written.
 	PutSegment(segment *datapb.SegmentInfo)
 	RemoveSegment(segmentID int64)
 	LoadSegments(segments []*datapb.SegmentInfo)
@@ -211,6 +217,10 @@ type metaStore struct {
 
 	// Channel checkpoints
 	checkpoints map[string]*msgpb.MsgPosition
+
+	// prunable caches the prunable null-count fields per collection (see
+	// prunableNullCountFields).
+	prunable typeutil.ConcurrentMap[int64, *prunableEntry]
 }
 
 // NewMetaStore creates an empty, ready-to-use MetaStore that owns the
@@ -223,6 +233,9 @@ func NewMetaStore(catalog metastore.DataCoordCatalog) MetaStore {
 		checkpoints: make(map[string]*msgpb.MsgPosition),
 	}
 	s.segments.Store(newSegmentTable())
+	s.OnCollectionRemoved(func(collectionID int64) {
+		s.prunable.Remove(collectionID)
+	})
 	s.SetCollectionSource(NewCollections())
 	return s
 }
@@ -269,8 +282,12 @@ func (s *metaStore) ViewCollection(collectionID int64, read func()) {
 // --- Segment write methods (in-memory) ---
 
 // PutSegment inserts or replaces a segment and emits the matching
-// DataCoordNumSegments change.
+// DataCoordNumSegments change. Like ApplySegments and LoadSegments, it
+// normalizes segment in place (see normalizeSegment), so segment must not be
+// visible to readers yet; its nested messages may be shared and are never
+// written.
 func (s *metaStore) PutSegment(segment *datapb.SegmentInfo) {
+	s.normalizeSegment(segment)
 	s.segments.Load().apply([]*datapb.SegmentInfo{segment}, nil, nil, true)
 }
 
@@ -280,10 +297,16 @@ func (s *metaStore) RemoveSegment(segmentID int64) {
 }
 
 func (s *metaStore) ApplySegments(puts []*datapb.SegmentInfo, removes []int64, hook func()) {
+	for _, segment := range puts {
+		s.normalizeSegment(segment)
+	}
 	s.segments.Load().apply(puts, removes, hook, true)
 }
 
 func (s *metaStore) LoadSegments(segments []*datapb.SegmentInfo) {
+	for _, segment := range segments {
+		s.normalizeSegment(segment)
+	}
 	s.segments.Load().apply(segments, nil, nil, false)
 }
 
@@ -652,8 +675,10 @@ func (s *metaStore) GcConfirm(ctx context.Context, collectionID, partitionID typ
 
 // SegmentNormalizer validates and rewrites a segment loaded from the catalog
 // before it enters the store. It returns the segment to install, which may be
-// the input itself. It runs concurrently across collections, so it must be
-// safe for concurrent use.
+// the input itself. The store then rewrites the returned segment and its
+// nested messages in place, so they must not be shared with anything else.
+// It runs concurrently across collections, so it must be safe for concurrent
+// use.
 type SegmentNormalizer func(segment *datapb.SegmentInfo) (*datapb.SegmentInfo, error)
 
 type allSegmentRecoveryCatalog interface {
@@ -763,7 +788,14 @@ func (s *metaStore) LoadFromRecovery(ctx context.Context, collectionIDs []int64,
 			}
 			records[i] = normalized
 		}
-		aggregates[worker].Add(records[i])
+		segment := records[i]
+		collection, _ := s.GetCollection(segment.GetCollectionID())
+		var prunable map[int64]struct{}
+		if len(segment.GetStats().GetNullCounts()) > 0 {
+			prunable = s.prunableFieldsOf(segment.GetCollectionID(), collection)
+		}
+		normalizeWith(segment, vchannelsOf(collection), prunable, false)
+		aggregates[worker].Add(segment)
 		if completed, report := rebuilt.Add(worker); report && completed < len(records) {
 			mlog.Info(ctx, "segment recovery normalization progress", mlog.Int("completedSegments", completed), mlog.Int("totalSegments", len(records)), mlog.Duration("duration", time.Since(rebuildStart)))
 		}

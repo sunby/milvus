@@ -38,7 +38,7 @@ first use, with no label-map construction on the observation hot path.
 | `manifest_translator` | Same construction, after reader open: `ManifestGroupTranslator` construction, including row counts, size estimates, cell planning and allocations. These metadata getters operate on the opened reader. |
 | `manifest_cache_slot` | Same construction, after translator construction: cache-slot creation in `ChunkedColumnGroup::EnsureMaterialized`. This lazy path fixes warmup to disabled. |
 | `manifest_group_wait` | Per caller that finds another caller holding the shared column group's construction mutex; the wait is not cancellable. Ready groups do not generate another build observation. |
-| `manifest_load_cells` | Per `ManifestGroupTranslator::get_cells`: planning, batch admission/submission, joins and result collection. Includes failed attempts. |
+| `manifest_load_cells` | Per `ManifestGroupTranslator::get_cells_async` (also used by its synchronous wrapper): planning, batch admission/submission, joins and result collection. Includes failed attempts. |
 | `load_batch_budget_wait` | Per batch: `LoadAdmissionController` admission of the batch's transient memory, including cancellation before admission. This is distinct from milvus-common cache resource reservation. Applies to both file-reader and manifest-reader batches. |
 | `load_batch_queue` | Per dequeued batch: storage-pool submission to worker entry, after budget admission. Pool submission failures are not dequeued samples. |
 | `manifest_read_batch` | Per manifest batch: `ChunkReader::get_chunks`. Includes reader synchronization, remote/local reads and decoding; not pure S3 service latency. Returned Arrow errors are explicitly counted as errors. |
@@ -47,6 +47,13 @@ first use, with no label-map construction on the observation hot path.
 | `load_indexes_batch`, `load_column_groups_batch` | Whole index/column-group batch wall time in Load or Reopen, including submission and worker waits. |
 | `load_indexes_wait`, `load_column_groups_wait` | WaitAllFutures inside the corresponding batch. Overlaps queue/run work. |
 | `load_index_queue/run`, `load_column_group_queue/run` | Per completed MIDDLE worker: submission to entry, then execution; both share the worker outcome. See [Cold Load](cold-load-stages.md) for the separate per-Load phase population. |
+
+On master, the coroutine-based async load pipeline also records
+`manifest_load_cells` and `manifest_build_chunk`. Its reader, admission, and
+executor internals bypass the legacy `LoadCellBatchesAsync`/`get_chunks` path, so
+`load_batch_budget_wait`, `load_batch_queue`, and `manifest_read_batch` describe
+only calls that enter those legacy functions. Missing samples from those three
+stages do not mean async reads had no I/O or waiting.
 
 The reserved `mvcc_prefetch_queue`, `mvcc_prefetch_run` and `mvcc_prefetch_wait` stages no longer collect samples. Sealed MVCC reads timestamps already held by the segment.
 
@@ -117,9 +124,10 @@ prefetch queue/run/wait, then `field_prefetch_prepare` versus `field_prefetch_lo
 For preparation inspect reader/translator/cache-slot and shared-build waits. For
 loading inspect batch budget/queue, reads and chunk construction. Check error
 counts and inflight together so a stalled or failed attempt does not disappear
-from the diagnosis. Request access/error logs and tracing remain available;
-per-task successful start/end/timing INFO logs and the per-field JSON stats
-conversion file-list INFO log are removed.
+from the diagnosis. Request access/error logs and tracing remain available.
+The per-field `convertJSONKeyStats` INFO log retains master's fields, including
+the file list. Per-task successful start/end/timing INFO logs are replaced by
+the stage metrics described above.
 
 ## Key packages and validation
 

@@ -48,7 +48,10 @@ func (s *Server) EnsureCollectionReady(ctx context.Context, req *querypb.EnsureC
 	if path != "" {
 		// Telemetry only: Proxy labels request latency with the readiness path
 		// this caller observed. Older Proxies ignore the entry.
-		status.ExtraInfo = map[string]string{stage.ReadinessPathKey: path}
+		if status.ExtraInfo == nil {
+			status.ExtraInfo = make(map[string]string)
+		}
+		status.ExtraInfo[stage.ReadinessPathKey] = path
 	}
 	return status, nil
 }
@@ -76,8 +79,10 @@ func (s *Server) ensureCollectionReadyWithPath(ctx context.Context, req *querypb
 		return "", context.Cause(ctx)
 	}
 	collectionID := req.GetCollectionID()
+	if s.collectionUsage != nil {
+		s.collectionUsage.touch(collectionID)
+	}
 	runtime := s.qviewsRuntime
-	s.collectionUsage.touch(collectionID)
 	checkStartedAt := time.Now()
 	progress := loadstatus.Get(runtime.loadConfigStore, runtime.shardViewRegistry, collectionID, req.GetExpectedVchannels())
 	if progress.Ready() {
@@ -119,7 +124,7 @@ func (s *Server) ensureCollectionReadyWithPath(ctx context.Context, req *querypb
 			return path, context.Cause(ctx)
 		}
 		callerTimer.End(r.Err)
-		if r.Err == nil {
+		if r.Err == nil && s.collectionUsage != nil {
 			// A long load gets a fresh TTI interval immediately before query execution.
 			s.collectionUsage.touch(collectionID)
 		}
@@ -157,10 +162,15 @@ func (s *Server) prepareAutoLoadRequest(ctx context.Context, coll *milvuspb.Desc
 	}
 	indexes, err := s.mixCoord.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{CollectionID: coll.GetCollectionID()})
 	if err = merr.CheckRPCCall(indexes, err); err != nil {
-		if errors.Is(err, merr.ErrIndexNotFound) {
+		if !errors.Is(err, merr.ErrIndexNotFound) {
+			return nil, err
+		}
+		// A collection with no vector field needs no index to be loaded, as in
+		// the Proxy LoadCollection task.
+		if typeutil.HasVectorField(schema) {
 			return nil, merr.WrapErrIndexNotFoundForCollection(coll.GetCollectionName())
 		}
-		return nil, err
+		indexes = &indexpb.DescribeIndexResponse{}
 	}
 	fieldIndexes := make(map[int64]int64)
 	for _, index := range indexes.GetIndexInfos() {

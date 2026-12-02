@@ -180,34 +180,6 @@ find_package(unordered_dense REQUIRED)
 find_package(absl REQUIRED)
 find_package(bson-1.0 REQUIRED)
 find_package(simde REQUIRED)
-find_package(milvus-common REQUIRED)
-# The stack uses a released milvus-common binary. Stage the two template
-# headers locally until the streaming interface ships in a Conan release.
-find_path(MILVUS_CACHE_HEADERS cachinglayer/CacheSlot.h
-          PATHS ${milvus-common_INCLUDE_DIRS} NO_DEFAULT_PATH REQUIRED)
-set(cache_overlay "${CMAKE_CURRENT_BINARY_DIR}/cache-include")
-set(cache_patch "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/milvus-common")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cache_patch}/cache-slot.patch")
-configure_file("${MILVUS_CACHE_HEADERS}/cachinglayer/CacheSlot.h"
-               "${cache_overlay}/stage/cachinglayer/CacheSlot.h" COPYONLY)
-find_program(PATCH_EXECUTABLE patch REQUIRED)
-execute_process(COMMAND "${PATCH_EXECUTABLE}" -fs -p1 -i "${cache_patch}/cache-slot.patch"
-                WORKING_DIRECTORY "${cache_overlay}/stage"
-                RESULT_VARIABLE cache_patch_status)
-if (cache_patch_status)
-    message(FATAL_ERROR "Failed to patch the pinned milvus-common CacheSlot")
-endif()
-file(MAKE_DIRECTORY "${cache_overlay}/cachinglayer")
-execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                "${cache_overlay}/stage/cachinglayer/CacheSlot.h"
-                "${cache_overlay}/cachinglayer/CacheSlot.h" RESULT_VARIABLE cache_copy_status)
-if (cache_copy_status)
-    message(FATAL_ERROR "Failed to stage CacheSlot")
-endif()
-configure_file("${cache_patch}/StreamingTranslator.h"
-               "${cache_overlay}/cachinglayer/StreamingTranslator.h" COPYONLY)
-include_directories(BEFORE "${cache_overlay}")
-
 if (LINUX)
     find_package(OpenBLAS CONFIG REQUIRED)
 endif()
@@ -442,6 +414,13 @@ ADD_DEFINITIONS(-DBOOST_GEOMETRY_INDEX_DETAIL_EXPERIMENTAL)
 # otherwise cpp code coverage tool will miss src folder
 using_ccache_if_defined(MILVUS_USE_CCACHE)
 add_subdirectory( thirdparty )
+# Fail at configure time rather than silently no-op'ing if the source-built
+# milvus-common include dir was not set (it is defined by the FetchContent
+# wrapper in thirdparty/milvus-common).
+if(NOT MILVUS_COMMON_INCLUDE_DIR)
+    message(FATAL_ERROR "MILVUS_COMMON_INCLUDE_DIR is unset; thirdparty/milvus-common did not configure")
+endif()
+include_directories(SYSTEM ${MILVUS_COMMON_INCLUDE_DIR})
 # Vendored projects may set global launch rules while they configure. Their
 # targets already retain the compiler launcher configured above.
 clear_global_ccache_launchers()
@@ -516,13 +495,9 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/rescores/
 )
 
 # cgo consumers need milvus-common headers in the core output include path.
-foreach(MILVUS_COMMON_INCLUDE_DIR IN LISTS milvus-common_INCLUDE_DIRS)
-    install(DIRECTORY ${MILVUS_COMMON_INCLUDE_DIR}/
-            DESTINATION include
-    )
-endforeach()
-
-install(DIRECTORY "${cache_overlay}/cachinglayer/" DESTINATION include/cachinglayer)
+install(DIRECTORY ${MILVUS_COMMON_INCLUDE_DIR}/
+        DESTINATION include
+)
 
 # Install monitor
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/monitor/

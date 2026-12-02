@@ -1789,29 +1789,6 @@ func (c *Client) LoadPartitions(ctx context.Context, req *querypb.LoadPartitions
 	})
 }
 
-// Prewarm ensures namespace partition data is loaded and prefetched in QueryCoord.
-func (c *Client) Prewarm(ctx context.Context, req *querypb.PrewarmRequest, opts ...grpc.CallOption) (*querypb.PrewarmResponse, error) {
-	req = typeutil.Clone(req)
-	commonpbutil.UpdateMsgBase(
-		req.GetBase(),
-		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.grpcClient.GetNodeID())),
-	)
-	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*querypb.PrewarmResponse, error) {
-		return client.Prewarm(ctx, req)
-	})
-}
-
-func (c *Client) DescribePrewarmTask(ctx context.Context, req *querypb.DescribePrewarmTaskRequest, opts ...grpc.CallOption) (*querypb.DescribePrewarmTaskResponse, error) {
-	req = typeutil.Clone(req)
-	commonpbutil.UpdateMsgBase(
-		req.GetBase(),
-		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.grpcClient.GetNodeID())),
-	)
-	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*querypb.DescribePrewarmTaskResponse, error) {
-		return client.DescribePrewarmTask(ctx, req)
-	})
-}
-
 // ReleasePartitions release the data of the specified partitions in the QueryCoord.
 func (c *Client) ReleasePartitions(ctx context.Context, req *querypb.ReleasePartitionsRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
 	req = typeutil.Clone(req)
@@ -2510,5 +2487,17 @@ func (c *Client) GetStreamingNodeQueryViewResources(ctx context.Context, req *da
 func (c *Client) GetQueryViewSegmentLoadInfo(ctx context.Context, req *querypb.GetQueryViewSegmentLoadInfoRequest, opts ...grpc.CallOption) (*querypb.GetQueryViewSegmentLoadInfoResponse, error) {
 	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*querypb.GetQueryViewSegmentLoadInfoResponse, error) {
 		return client.GetQueryViewSegmentLoadInfo(ctx, req, opts...)
+	})
+}
+
+func (c *Client) GetDataViewRetention(ctx context.Context, req *datapb.GetDataViewRetentionRequest, opts ...grpc.CallOption) (*datapb.GetDataViewRetentionResponse, error) {
+	req = typeutil.Clone(req)
+	if req.Base == nil {
+		req.Base = commonpbutil.NewMsgBase()
+	}
+	req.Base = commonpbutil.UpdateMsgBase(req.GetBase(),
+		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.sess.ServerID)))
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*datapb.GetDataViewRetentionResponse, error) {
+		return client.GetDataViewRetention(ctx, req, opts...)
 	})
 }

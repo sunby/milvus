@@ -7,11 +7,11 @@ In streaming mode, QueryCoord releases collections after their time to idle (TTI
 - The feature is effective only when both `queryCoord.autoRelease.enabled` and `proxy.enableAutoLoad` are enabled. It depends on the existing complete DQL retry: a collection-not-loaded, view-not-found, or view-invalidated error during loading or execution sends the request back through automatic loading before another query attempt.
 - The TTI should be substantially longer than normal query latency. It measures time since the latest query attempt. Request completion does not refresh it; there are no in-flight request counts or completion notifications.
 - Loading, a long-running query, or an iterator waiting for its next page does not prevent expiration. Retries remain bounded by the original request deadline and retry limit, so repeated releases or slow loading can still cause the request to fail.
-- Collections loaded manually or automatically are eligible. The collection property `collection.autorelease.tti.seconds=-1` exempts a collection from both release triggers.
+- Ready collections loaded manually or automatically are eligible. The collection property `collection.autorelease.tti.seconds=-1` exempts a collection from both release triggers.
 
 ## Component responsibilities and flow
 
-**Proxy** sends one `EnsureCollectionReady` RPC per complete DQL attempt of Search, HybridSearch, and Query, and per read attempt of a Delete by expression, partial Upsert or AutoID Upsert, and retries the whole request or read on a recoverable release or view error. QueryCoord shares load submission and the readiness wait among all callers of a collection.
+**Proxy** sends one `EnsureCollectionReady` RPC per complete DQL attempt of Search, HybridSearch, and Query, and retries the whole request on a recoverable release or view error. QueryCoord shares load submission and the readiness wait among all callers of a collection.
 
 **QueryCoord** keeps an in-memory `collectionID -> lastActiveAt` map. Existing readiness RPCs refresh activity, and a periodic scan of load configs selects candidates for release. Requests from different Proxies update the same collection timestamp using QueryCoord's local clock.
 
@@ -37,13 +37,13 @@ QueryCoord periodically scans load configs
 - `EnsureCollectionReady` refreshes an existing record on entry.
 - A caller that joined a shared load or wait refreshes the record again after readiness is confirmed, immediately before returning success. It does not refresh activity while waiting or when returning an error.
 - Readiness RPCs only refresh records already initialized by the scanner. Request completion and internal requery stages do not refresh activity separately. A complete DQL retry refreshes it through the next initial check.
-- DML other than those reads, load-progress requests, monitoring, and background operations do not refresh activity.
+- DML, load-progress requests, monitoring, and background operations do not refresh activity.
 
 ### Scanning and release
 
 The TTI starts when a scan first sees a load config. Later scans keep the existing timestamp. A scan reads the collection's TTI override. Loading time counts toward TTI expiration.
 
-The primary QueryCoord samples balanceable Worker QueryNodes by resource group. Each group's memory ratio is the sum of process resident memory excluding shared pages divided by the sum of memory limits. A group enters memory pressure at the high watermark and leaves it at the low watermark. A group with incomplete readings is skipped for the current scan. In pressured groups, the scanner selects the oldest ready collections, up to `lruMaxEvictionsPerScan` across all groups. TTI expirations do not count toward that limit.
+The primary QueryCoord samples balanceable Worker QueryNodes by resource group. Each group's memory ratio is the sum of process resident memory excluding shared pages divided by the sum of memory limits. A group enters memory pressure at the high watermark and leaves it at the low watermark. A group with incomplete readings is skipped for the current scan. In pressured groups, the scanner selects the oldest ready collections, within a shared limit of `lruMaxEvictionsPerScan` queued and running memory-pressure releases across all groups. TTI expirations do not count toward that limit.
 
 The scanner queues candidates and returns. A collection can appear in the queue or in a running release once at a time. When a release finishes, QueryCoord fills the available slots from the queue. Failed releases are eligible for a later scan if their load config still exists.
 
@@ -90,7 +90,7 @@ All autoRelease parameters are marked as version `3.0.0` and support runtime upd
 | `releaseConcurrency` | The next dispatch uses the new concurrency limit |
 | `lruHighWatermarkPercentage` | A group at or above this percentage enters memory pressure |
 | `lruLowWatermarkPercentage` | A group at or below this percentage leaves memory pressure |
-| `lruMaxEvictionsPerScan` | Maximum memory-pressure candidates selected per scan |
+| `lruMaxEvictionsPerScan` | Maximum queued and running memory-pressure releases |
 
 The TTI, scan interval, and concurrency must be positive. The TTI and scan interval must also fit in `time.Duration`. If autoRelease is enabled while autoLoad is disabled, QueryCoord logs a warning and leaves automatic release disabled.
 

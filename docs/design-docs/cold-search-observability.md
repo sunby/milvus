@@ -16,7 +16,10 @@ or catalog write amplification on a production workload.
 
 ## Metrics and populations
 
-Existing metric names and labels are unchanged. New durations use seconds:
+Existing metric names and labels are unchanged. In particular,
+`milvus_proxy_req_count` retains its database and collection labels and master's
+existing optional collection-level aggregation behavior. The new stage metrics
+do not change that request-counter contract. New durations use seconds:
 
 - `milvus_qv_stage_duration_seconds{component,operation,stage,result}`
 - `milvus_qv_stage_inflight{component,operation,stage}`
@@ -24,13 +27,19 @@ Existing metric names and labels are unchanged. New durations use seconds:
 - `milvus_qv_request_stage_duration_seconds{operation,path,latency_class,stage,result}`
 - `milvus_qv_flush_oldest_pending_seconds`
 
-Labels at instrumentation sites are fixed enums. No collection, shard, segment,
-node, request ID, error string, or manifest path becomes a metric label. Histogram
+Labels for these stage families are fixed enums. No collection, shard, segment,
+node, request ID, error string, or manifest path becomes a stage label. Histogram
 result series are created on first observation and then cached. Inflight starts
 at Begin, including hangs. Stages that reuse existing completed intervals via
 Observe have no inflight series; absence is not zero. `result` distinguishes success, error,
 canceled, timeout, superseded, and expected `not_ready` checks. Embedded RPC
 Status is inspected; a nil Go error is not sufficient to classify success.
+Go cancellation outcomes recognize context/gRPC cancellation, operator request
+cancellation, and the segcore FollyCancel code after the CStatus/Status round trip.
+Errors whose upstream API has erased that identity remain `error`; this PR does
+not rewrite upstream error policy. Native timers use the coarser success/error
+split, with cancellation included in error. A deadline converted to a native
+cancellation cannot be distinguished from other cancellations at that boundary.
 
 | Component / operation | Stages | Unit and boundary |
 | --- | --- | --- |
@@ -38,7 +47,7 @@ Status is inspected; a nil Go error is not sufficient to classify success.
 | Request cohort histogram | total, readiness, execution, retry_wait | Same completed requests; total = readiness + execution + retry_wait, including zero execution on readiness failure |
 | Coord / auto_load | shared_lifecycle, load_submit, ready_wait, caller_wait | QueryCoord owns automatic loading. Lifecycle stages count once per singleflight worker; caller_wait counts each EnsureCollectionReady RPC that joined it |
 | Coord / readiness | check | One EnsureCollectionReady fast-path check; `not_ready` when the caller must join a load |
-| Coord / reconcile | trigger_wait, snapshot, plan, apply, total | Coalesced trigger batch's oldest enqueue; one reconciliation for the others |
+| Coord / reconcile | trigger_wait, snapshot, plan, apply, total | First scored shard entering an empty priority queue (or the previous claim leaving a backlog) until the next batch claim; one reconciliation for the others |
 | Coord / apply | ensure, prepare, release, shard_lock_wait, shard_lock_hold, pin_dataview, publish_stats | One prepare/release; pin_dataview runs outside the manager lock, and the lock stages cover the critical section that follows it |
 | Coord / flush | pending_total, batch_hold, same_shard_wait, eligible_wait | One merged pending shard cohort; original enqueue survives merges; reasons are exclusive |
 | Coord / flush | pack, catalog_save, after_persist, sync_enqueue, execute | One claimed batch; catalog_save/views counts attempted persisted entries |
@@ -56,7 +65,7 @@ Status is inspected; a nil Go error is not sufficient to classify success.
 | StreamingNode / view_load | prepare, catalog_save | View resource acquire to Ready; actual SaveQueryViews call returns before catalog_save ends |
 | StreamingNode / prepare | runtime_initialize, data_version | Runtime initialization/version preparation, including errors |
 | StreamingNode / bm25_stats | ensure_materialized, shared_wait, load, read_decode | Query-time lazy materialization, wait by a caller joining another's materialization, per-segment load, per-file streaming read and decode |
-| Proxy / shard_query | get_plan, fanout, node_dispatch | Each shard attempt and work-node dispatch; attempt/attempts counts retries too |
+| Proxy / shard_query | get_plan, fanout, node_dispatch | Each shard attempt and work-node dispatch, including retries. For streaming requests, fanout and node_dispatch end when streams open. Later chunk receives are outside these timers. |
 | StreamingNode / query_plan | total, lease, mvcc, global_optimize, build_nodes | One plan RPC; global optimizer includes lazy BM25 work |
 | QueryNode / query_acquire; StreamingNode / query_acquire | lease, local_optimize, visibility_wait, segment_handles | Each Search/Query acquire path |
 | Worker / Search | total, acquire_tasks, execute_tasks | Shared SearchOnView execution code; includes QN and SN, distinguish deployment via target labels |
@@ -128,3 +137,27 @@ both versions. Compare logical request totals and slow cohorts first, then view
 completion, flush write count/batch size, etcd latency, and node loading/execution.
 The patch does not deploy itself or produce a new performance result. Native
 cache misses at query time and collection readiness are separate axes.
+
+## Node scheduler telemetry
+
+The scheduler exports `milvus_node_scheduler_concurrency`,
+`pending_task_count`, `running_task_count`, `task_queue_duration_seconds`,
+`task_execution_duration_seconds`, and `task_execution_total` under the same
+`milvus_node_scheduler_` prefix. Capacity is summed across live scheduler
+instances on the node; resize and close adjust only that instance's contribution.
+Task series have fixed concrete task types (or a stable wrapper-provided type),
+not request identifiers. The existing node ID label identifies the process.
+QN can create its scheduler before session registration. Gauge contributions
+move to the assigned node ID on the next update (or the five-second reporter
+for an idle scheduler); observations already recorded before registration keep
+their original label.
+
+Pending counts and queue duration include delayed retry backoff. Queue duration
+ends when a task is dequeued for execution or canceled while pending. Execution
+counters count attempts with success, retry, fail, or cancel outcomes; a task
+canceled before execution contributes no execution attempt. Five-second summary
+logs report per-type counts and queue/execution durations. This instrumentation
+preserves master's priority ordering, fairness and cumulative worker limits.
+Changing a queued task's priority or promoting a delayed retry does not count
+another enqueue or reset its telemetry wait interval. Metrics remain aggregated
+by task type; they do not add priority labels or per-band capacity gauges.

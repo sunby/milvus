@@ -1738,14 +1738,6 @@ func (coord *MixCoordMock) LoadPartitions(ctx context.Context, in *querypb.LoadP
 	return merr.Success(), nil
 }
 
-func (coord *MixCoordMock) Prewarm(ctx context.Context, in *querypb.PrewarmRequest, opts ...grpc.CallOption) (*querypb.PrewarmResponse, error) {
-	return &querypb.PrewarmResponse{Status: merr.Success()}, nil
-}
-
-func (coord *MixCoordMock) DescribePrewarmTask(ctx context.Context, in *querypb.DescribePrewarmTaskRequest, opts ...grpc.CallOption) (*querypb.DescribePrewarmTaskResponse, error) {
-	return &querypb.DescribePrewarmTaskResponse{Status: merr.Success()}, nil
-}
-
 func (coord *MixCoordMock) ReleasePartitions(ctx context.Context, in *querypb.ReleasePartitionsRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
 	return merr.Success(), nil
 }
@@ -2131,4 +2123,8 @@ func (coord *MixCoordMock) ListRunningRequests(ctx context.Context, in *milvuspb
 
 func (coord *MixCoordMock) CancelRequests(ctx context.Context, in *milvuspb.CancelRequestsRequest, opts ...grpc.CallOption) (*milvuspb.CancelRequestsResponse, error) {
 	return &milvuspb.CancelRequestsResponse{Status: merr.Success()}, nil
+}
+
+func (*MixCoordMock) GetDataViewRetention(context.Context, *datapb.GetDataViewRetentionRequest, ...grpc.CallOption) (*datapb.GetDataViewRetentionResponse, error) {
+	return nil, merr.Wrap(merr.ErrServiceUnimplemented, "GetDataViewRetention is not configured by this test")
 }

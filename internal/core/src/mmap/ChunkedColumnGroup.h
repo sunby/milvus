@@ -44,7 +44,7 @@
 #include "common/OpContext.h"
 #include "mmap/ChunkPrefetch.h"
 #include "common/Span.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkedColumn.h"
 #include "mmap/ColumnOffsetLookup.h"
 #include "monitor/QueryMetrics.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
@@ -382,7 +382,7 @@ class ChunkedColumnGroup {
     std::unique_ptr<LazyInitState> lazy_init_;
 };
 
-class ProxyChunkColumn : public ChunkedColumnInterface {
+class ProxyChunkColumn : public RawColumnBase {
  public:
     explicit ProxyChunkColumn(std::shared_ptr<ChunkedColumnGroup> group,
                               FieldId field_id,
@@ -442,13 +442,13 @@ class ProxyChunkColumn : public ChunkedColumnInterface {
     ScanResult
     Scan(milvus::OpContext* op_ctx, const ScanOptions& options) const override {
         group_->Prepare(op_ctx);
-        return ChunkedColumnInterface::Scan(op_ctx, options);
+        return RawColumnBase::Scan(op_ctx, options);
     }
 
     TakeResultPtr
     Take(milvus::OpContext* op_ctx, TakeOptions options) const override {
         group_->Prepare(op_ctx);
-        return ChunkedColumnInterface::Take(op_ctx, std::move(options));
+        return RawColumnBase::Take(op_ctx, std::move(options));
     }
 
     PinWrapper<const char*>
@@ -566,8 +566,13 @@ class ProxyChunkColumn : public ChunkedColumnInterface {
     // TODO(tiered storage): make it async
     void
     PrefetchChunks(milvus::OpContext* op_ctx,
-                   const std::vector<int64_t>& chunk_ids) const override {
-        group_->PrefetchGroupChunks(op_ctx, chunk_ids);
+                   const std::vector<int64_t>& chunk_ids,
+                   bool speculative = false) const override {
+        if (speculative) {
+            group_->PrefetchGroupChunks(op_ctx, chunk_ids);
+        } else {
+            group_->GetGroupChunks(op_ctx, chunk_ids);
+        }
     }
 
     bool
@@ -954,11 +959,9 @@ class ProxyChunkColumn : public ChunkedColumnInterface {
     }
 
  protected:
-    std::unique_ptr<ColumnPlanner>
-    BuildPlanner() const override {
-        return std::make_unique<ColumnPlanner>(
-            GetNumRowsUntilChunk(),
-            OffsetLookupOptions{OffsetLookupStrategy::BatchBinary});
+    detail::OffsetLookupOptions
+    GetOffsetLookupOptions() const override {
+        return {detail::OffsetLookupStrategy::BatchBinary};
     }
 
     void

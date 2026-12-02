@@ -18,8 +18,6 @@ package meta
 
 import (
 	"context"
-	"path"
-	"strings"
 	"sync"
 
 	"golang.org/x/sync/semaphore"
@@ -135,90 +133,11 @@ func SegmentIndexFilePaths(rootPath string, segIdx *model.SegmentIndex, segment 
 	return builder.BuildFilePaths(segIdx.IndexFileKeys), nil
 }
 
-// manifestIndexUsable is the acceptance rule of manifestIndexFilePathInfo,
-// checked without building the load metadata: an entry that cannot produce a
-// safe file list is unusable. Readers and writers share it, so they cannot
-// drift apart.
-func manifestIndexUsable(manifestIndex packed.ManifestIndexInfo) bool {
-	if manifestIndex.Path == "" || manifestIndex.IndexName == "" || manifestIndex.IndexType == "" ||
-		manifestIndex.IndexStorePathVersion < indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED ||
-		manifestIndex.NumRows < 0 || manifestIndex.SerializedSize < 0 || manifestIndex.MemSize < 0 ||
-		len(manifestIndex.IndexFileKeys) == 0 {
-		return false
-	}
-	for _, fileKey := range manifestIndex.IndexFileKeys {
-		// Index file keys are plain file names under Path. Reject anything that
-		// could escape the artifact directory of a manifest we did not write.
-		if fileKey == "" || path.IsAbs(fileKey) || path.Base(fileKey) != fileKey || fileKey == "." || fileKey == ".." {
-			return false
-		}
-	}
-	return true
-}
-
-// manifestIndexFilePathInfo projects one manifest index entry into the load
-// metadata QueryNode consumes. It returns false for an entry that cannot
-// produce a safe file list, which the caller treats as "no manifest artifact".
-func manifestIndexFilePathInfo(segmentID int64, manifestIndex packed.ManifestIndexInfo) (*indexpb.IndexFilePathInfo, bool) {
-	if !manifestIndexUsable(manifestIndex) {
-		return nil, false
-	}
-
-	filePaths := make([]string, 0, len(manifestIndex.IndexFileKeys))
-	for _, fileKey := range manifestIndex.IndexFileKeys {
-		if metautil.IsSegmentRooted(manifestIndex.IndexStorePathVersion) {
-			filePaths = append(filePaths, strings.TrimRight(manifestIndex.Path, "/")+"/"+fileKey)
-		} else {
-			filePaths = append(filePaths, path.Join(manifestIndex.Path, fileKey))
-		}
-	}
-
-	return &indexpb.IndexFilePathInfo{
-		SegmentID:                 segmentID,
-		FieldID:                   manifestIndex.FieldID,
-		IndexID:                   manifestIndex.IndexID,
-		BuildID:                   manifestIndex.BuildID,
-		IndexName:                 manifestIndex.IndexName,
-		IndexType:                 manifestIndex.IndexType,
-		IndexParams:               []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: manifestIndex.IndexType}},
-		IndexFilePaths:            filePaths,
-		SerializedSize:            uint64(manifestIndex.SerializedSize),
-		MemSize:                   uint64(manifestIndex.MemSize),
-		IndexVersion:              manifestIndex.IndexVersion,
-		NumRows:                   manifestIndex.NumRows,
-		CurrentIndexVersion:       manifestIndex.CurrentIndexVersion,
-		CurrentScalarIndexVersion: manifestIndex.CurrentScalarIndexVersion,
-		IndexStorePathVersion:     manifestIndex.IndexStorePathVersion,
-	}, true
-}
-
-// ManifestIndexFilePathInfoForSegment validates resolved reader paths against the
-// owning segment and storage root. Writers check staged relative paths with
-// manifestIndexUsable, before milvus-storage resolves them.
 func ManifestIndexFilePathInfoForSegment(rootPath string, segment *datapb.SegmentInfo,
 	entry packed.ManifestIndexInfo,
 ) (*indexpb.IndexFilePathInfo, bool) {
-	if !manifestIndexPathOwnedBySegment(rootPath, segment, entry) {
-		return nil, false
-	}
-	return manifestIndexFilePathInfo(segment.GetID(), entry)
-}
-
-// manifestIndexUsableForSegment is the acceptance rule of
-// ManifestIndexFilePathInfoForSegment, checked without building the load
-// metadata.
-func manifestIndexUsableForSegment(rootPath string, segment *datapb.SegmentInfo, entry packed.ManifestIndexInfo) bool {
-	return manifestIndexPathOwnedBySegment(rootPath, segment, entry) && manifestIndexUsable(entry)
-}
-
-func manifestIndexPathOwnedBySegment(rootPath string, segment *datapb.SegmentInfo, entry packed.ManifestIndexInfo) bool {
-	expected := metautil.NewIndexPathBuilder(rootPath, entry.IndexStorePathVersion,
-		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
-		entry.BuildID, entry.IndexVersion).WithManifestPath(segment.GetManifestPath()).BuildPrefix()
-	if metautil.IsSegmentRooted(entry.IndexStorePathVersion) {
-		return entry.Path == expected
-	}
-	return path.Clean(entry.Path) == expected
+	return packed.ManifestIndexFilePathInfoForSegment(rootPath, segment.GetManifestPath(),
+		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), entry)
 }
 
 // Bound outstanding reads by both the configured scan concurrency and the
@@ -242,6 +161,11 @@ func (m *Meta) ReadManifestIndexesWithIO(ctx context.Context, io *packed.Manifes
 	defer m.manifestReadSlots.Release(1)
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// Per-request readers allocate their native context only after admission.
+	if io == nil {
+		io = packed.NewManifestIOContext(1)
+		defer io.Close()
 	}
 	return packed.GetManifestIndexInfosAsync(ctx, io, manifestPath, config)
 }
@@ -280,7 +204,7 @@ func (m *Meta) admitManifestIndexRead(ctx context.Context, complete func([]packe
 // predicate rather than restating the field checks, so writer and readers
 // cannot drift apart.
 func ValidateManifestIndexPublishable(segmentID int64, manifestIndex packed.ManifestIndexInfo) error {
-	if !manifestIndexUsable(manifestIndex) {
+	if !packed.ManifestIndexUsable(manifestIndex) {
 		return merr.WrapErrServiceInternalMsg(
 			"refusing to publish unusable index entry for segment %d: indexID %d buildID %d indexName %q",
 			segmentID, manifestIndex.IndexID, manifestIndex.BuildID, manifestIndex.IndexName)
@@ -576,7 +500,8 @@ func (m *Meta) recoverManifestIndexes(ctx context.Context, result *manifestIndex
 func projectManifestIndexes(rootPath string, segment *SegmentInfo, entries []packed.ManifestIndexInfo) ([]*model.SegmentIndex, error) {
 	indexes := make([]*model.SegmentIndex, 0, len(entries))
 	for _, entry := range entries {
-		if !manifestIndexUsableForSegment(rootPath, segment.SegmentInfo, entry) {
+		if !packed.ManifestIndexUsableForSegment(rootPath, segment.GetManifestPath(),
+			segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), entry) {
 			return nil, merr.Wrapf(merr.ErrDataIntegrity,
 				"segment %d manifest holds an unusable index entry: indexID %d buildID %d", segment.GetID(), entry.IndexID, entry.BuildID)
 		}

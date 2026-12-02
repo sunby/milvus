@@ -632,7 +632,7 @@ type SearchReqV2 struct {
 	GroupByField      string                     `json:"groupingField"`
 	GroupSize         *int32                     `json:"groupSize"`
 	StrictGroupSize   *bool                      `json:"strictGroupSize"`
-	Limit             int32                      `json:"limit"`
+	Limit             *int32                     `json:"limit"`
 	Offset            int32                      `json:"offset"`
 	OutputFields      []string                   `json:"outputFields"`
 	SearchParams      map[string]interface{}     `json:"searchParams"`
@@ -692,7 +692,7 @@ type SubSearchReq struct {
 	Filter            string                     `json:"filter"`
 	GroupByField      string                     `json:"groupingField"`
 	MetricType        string                     `json:"metricType"`
-	Limit             int32                      `json:"limit"`
+	Limit             *int32                     `json:"limit"`
 	Offset            int32                      `json:"offset"`
 	SearchParams      map[string]interface{}     `json:"params"`
 	ExprParams        map[string]json.RawMessage `json:"exprParams"`
@@ -706,7 +706,7 @@ type HybridSearchReq struct {
 	PartitionNames    []string              `json:"partitionNames"`
 	Search            []SubSearchReq        `json:"search"`
 	Rerank            Rand                  `json:"rerank"`
-	Limit             int32                 `json:"limit"`
+	Limit             *int32                `json:"limit"`
 	Offset            int32                 `json:"offset"`
 	GroupByField      string                `json:"groupingField"`
 	GroupSize         *int32                `json:"groupSize"`
@@ -735,24 +735,6 @@ type PartitionsReq struct {
 
 func (req *PartitionsReq) GetDbName() string         { return req.DbName }
 func (req *PartitionsReq) GetCollectionName() string { return req.CollectionName }
-
-type NamespacePrewarmReq struct {
-	DbName         string `json:"dbName"`
-	CollectionName string `json:"collectionName" binding:"required"`
-	NamespaceName  string `json:"namespaceName" binding:"required"`
-	TTLSeconds     int64  `json:"ttlSeconds"`
-	Priority       string `json:"priority"`
-}
-
-func (req *NamespacePrewarmReq) GetDbName() string         { return req.DbName }
-func (req *NamespacePrewarmReq) GetCollectionName() string { return req.CollectionName }
-
-type DescribePrewarmTaskReq struct {
-	DbName string `json:"dbName"`
-	TaskID string `json:"taskId" binding:"required"`
-}
-
-func (req *DescribePrewarmTaskReq) GetDbName() string { return req.DbName }
 
 type UserReq struct {
 	UserName string `json:"userName" binding:"required"`
@@ -1067,11 +1049,12 @@ func (field *FieldSchema) GetStructArrayProto(ctx context.Context) (*schemapb.St
 		typeParams[key] = param
 	}
 	return (&StructArrayFieldSchema{
-		FieldName:   field.FieldName,
-		Description: field.Description,
-		Fields:      field.Fields,
-		TypeParams:  typeParams,
-		Nullable:    field.Nullable,
+		FieldName:     field.FieldName,
+		Description:   field.Description,
+		ExternalField: field.ExternalField,
+		Fields:        field.Fields,
+		TypeParams:    typeParams,
+		Nullable:      field.Nullable,
 	}).GetProto(ctx)
 }
 
@@ -1081,11 +1064,12 @@ func (field *FieldSchema) GetStructArrayProto(ctx context.Context) (*schemapb.St
 // An Array<Array<T>> sub-field is an Array with elementDataType Array and a
 // typeSchema.
 type StructArrayFieldSchema struct {
-	FieldName   string                 `json:"fieldName" binding:"required"`
-	Description string                 `json:"description"`
-	Fields      []FieldSchema          `json:"fields" binding:"required"`
-	TypeParams  map[string]interface{} `json:"typeParams"`
-	Nullable    bool                   `json:"nullable"`
+	FieldName     string                 `json:"fieldName" binding:"required"`
+	Description   string                 `json:"description"`
+	ExternalField string                 `json:"externalField"`
+	Fields        []FieldSchema          `json:"fields" binding:"required"`
+	TypeParams    map[string]interface{} `json:"typeParams"`
+	Nullable      bool                   `json:"nullable"`
 }
 
 // GetProto converts the RESTful StructArrayFieldSchema to its proto counterpart.
@@ -1095,10 +1079,11 @@ func (sf *StructArrayFieldSchema) GetProto(ctx context.Context) (*schemapb.Struc
 		return nil, merr.WrapErrParameterInvalidMsg("struct field %s must contain at least one sub-field", sf.FieldName)
 	}
 	proto := &schemapb.StructArrayFieldSchema{
-		Name:        sf.FieldName,
-		Description: sf.Description,
-		TypeParams:  []*commonpb.KeyValuePair{},
-		Nullable:    sf.Nullable,
+		Name:          sf.FieldName,
+		Description:   sf.Description,
+		TypeParams:    []*commonpb.KeyValuePair{},
+		Nullable:      sf.Nullable,
+		ExternalField: sf.ExternalField,
 	}
 	parentTypeParams := make(map[string]string, len(sf.TypeParams))
 	for key, param := range sf.TypeParams {

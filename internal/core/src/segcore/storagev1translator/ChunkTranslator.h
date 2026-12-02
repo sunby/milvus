@@ -92,6 +92,13 @@ class ChunkTranslator
     get_cells(milvus::OpContext* ctx,
               const std::vector<milvus::cachinglayer::cid_t>& cids) override;
 
+    // Await downloads without occupying the caller; issued reads drain on failure.
+    folly::coro::Task<std::vector<
+        std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<milvus::Chunk>>>>
+    get_cells_async(
+        milvus::OpContext* ctx,
+        const std::vector<milvus::cachinglayer::cid_t>& cids) override;
+
     folly::coro::Task<void>
     load_cells(OpContext* ctx,
                const std::vector<cachinglayer::cid_t>& cids,
@@ -116,10 +123,6 @@ class ChunkTranslator
     }
 
  private:
-    void
-    load_impl(OpContext* ctx,
-              const std::vector<cachinglayer::cid_t>& cids,
-              const Publish& publish);
     std::vector<FileInfo> file_infos_;
     int64_t segment_id_;
     int64_t field_id_;

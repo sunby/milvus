@@ -19,6 +19,7 @@ package querycoordv2
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	walbalance "github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadstatus"
+	"github.com/milvus-io/milvus/internal/views/coord/viewfeedback"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -47,9 +49,9 @@ const (
 )
 
 type releaseCandidate struct {
-	collectionID int64
-	lastActiveAt time.Time
-	reason       collectionReleaseReason
+	collectionID        int64
+	lastActiveUnixNanos int64
+	reason              collectionReleaseReason
 }
 
 type collectionMemoryUsage struct {
@@ -60,19 +62,22 @@ type collectionUsageManager struct {
 	s  *Server
 	mu sync.Mutex
 
-	enabled       bool
-	lastActiveAt  map[int64]time.Time
-	configWatcher config.EventHandler
-	configChanged chan struct{}
+	enabled             bool
+	lastActiveUnixNanos map[int64]int64
+	configWatcher       config.EventHandler
+	configChanged       chan struct{}
 
 	// Pressure is retained between the low and high watermarks, per pool.
 	memoryPressure map[string]bool
-	// pressureSample only includes pools with complete readings in the latest scan.
 	pressureSample map[string]bool
 
-	releaseQueue     []releaseCandidate
-	releasing        map[int64]struct{} // queued or in flight
+	releaseQueue []releaseCandidate
+	// Entries cover queued and running releases. Removing a load invalidates
+	// its queued release, even if the collection is loaded again before dispatch.
+	releasing        map[int64]bool
 	releasesInFlight int
+	// Counts LRU releases from admission until completion or discard.
+	lruReleasesOutstanding int
 
 	stop context.CancelFunc
 	wg   sync.WaitGroup
@@ -81,11 +86,11 @@ type collectionUsageManager struct {
 func newCollectionUsageManager(s *Server) *collectionUsageManager {
 	params := paramtable.Get()
 	m := &collectionUsageManager{
-		s:              s,
-		lastActiveAt:   make(map[int64]time.Time),
-		memoryPressure: make(map[string]bool),
-		releasing:      make(map[int64]struct{}),
-		configChanged:  make(chan struct{}, 1),
+		s:                   s,
+		lastActiveUnixNanos: make(map[int64]int64),
+		memoryPressure:      make(map[string]bool),
+		releasing:           make(map[int64]bool),
+		configChanged:       make(chan struct{}, 1),
 	}
 	s.qviewsRuntime.loadConfigStore.RegisterObserver(m.handleLoadConfigChange)
 	m.configWatcher = config.NewHandler(fmt.Sprintf("collection-usage-config-%p", m), func(*config.Event) {
@@ -107,9 +112,7 @@ func (m *collectionUsageManager) refreshConfig() {
 
 	m.enabled = autoReleaseEnabled && autoLoadEnabled
 	if !m.enabled {
-		clear(m.lastActiveAt)
-		clear(m.memoryPressure)
-		m.pressureSample = nil
+		m.resetUsageLocked()
 	}
 	m.mu.Unlock()
 	if misconfigured {
@@ -187,9 +190,7 @@ func (m *collectionUsageManager) close() {
 	params.Unwatch(params.ProxyCfg.EnableAutoLoad.Key, m.configWatcher)
 	m.mu.Lock()
 	m.enabled = false
-	clear(m.lastActiveAt)
-	clear(m.memoryPressure)
-	m.pressureSample = nil
+	m.resetUsageLocked()
 	m.mu.Unlock()
 	if m.stop != nil {
 		m.stop()
@@ -197,17 +198,21 @@ func (m *collectionUsageManager) close() {
 	m.wg.Wait()
 }
 
-// touch records a DQL attempt once the scanner has initialized this load's
-// idle timer from its load config.
-// Requests are not tracked individually; even a running query can outlive TTI.
+func (m *collectionUsageManager) resetUsageLocked() {
+	clear(m.lastActiveUnixNanos)
+	clear(m.memoryPressure)
+	m.pressureSample = nil
+	for _, candidate := range m.releaseQueue {
+		m.removeReleaseLocked(candidate)
+	}
+	m.releaseQueue = nil
+}
+
 func (m *collectionUsageManager) touch(collectionID int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.enabled {
-		return
-	}
-	if _, initialized := m.lastActiveAt[collectionID]; initialized {
-		m.lastActiveAt[collectionID] = time.Now()
+	if _, tracked := m.lastActiveUnixNanos[collectionID]; m.enabled && tracked {
+		m.lastActiveUnixNanos[collectionID] = time.Now().UnixNano()
 	}
 }
 
@@ -216,7 +221,10 @@ func (m *collectionUsageManager) handleLoadConfigChange(collectionID int64, rele
 		return
 	}
 	m.mu.Lock()
-	delete(m.lastActiveAt, collectionID)
+	delete(m.lastActiveUnixNanos, collectionID)
+	if _, scheduled := m.releasing[collectionID]; scheduled {
+		m.releasing[collectionID] = false
+	}
 	m.mu.Unlock()
 }
 
@@ -241,40 +249,50 @@ func (m *collectionUsageManager) scan(ctx context.Context) {
 
 	snapshot := m.s.qviewsRuntime.loadConfigStore.Snapshot()
 	pressure := m.pressuredPools(ctx)
-	limit := paramtable.Get().QueryCoordCfg.AutoReleaseLRUMaxEvictions.GetAsInt()
+	feedback := m.s.qviewsRuntime.viewFeedback.GetPlanningSnapshot()
+	lruLimit := paramtable.Get().QueryCoordCfg.AutoReleaseLRUMaxEvictions.GetAsInt()
+	m.mu.Lock()
+	lruBudget := lruLimit - m.lruReleasesOutstanding
+	m.mu.Unlock()
 	lru := typeutil.NewObjectArrayBasedMaximumHeap(nil, func(candidate releaseCandidate) int64 {
-		return candidate.lastActiveAt.UnixNano()
+		return candidate.lastActiveUnixNanos
 	})
 	candidates := make([]releaseCandidate, 0)
 	for collectionID, cfg := range snapshot.ConfigsMap() {
 		if ctx.Err() != nil {
 			return
 		}
-		candidate, tti, ok := m.releaseCandidate(ctx, collectionID)
+		if !m.collectionReady(collectionID) {
+			continue
+		}
+		candidate, tti, ok := m.releaseCandidate(ctx, cfg, feedback)
 		if !ok {
 			continue
 		}
 		if tti < 0 {
 			continue
 		}
-		if idleFor(candidate.lastActiveAt, tti) {
+		if idleFor(candidate.lastActiveUnixNanos, tti) {
 			candidate.reason = releaseReasonTTI
 			candidates = append(candidates, candidate)
 			continue
 		}
-		if underMemoryPressure(cfg, pressure) && m.collectionProgress(collectionID).Ready() {
+		if lruBudget > 0 && underMemoryPressure(cfg, pressure) {
 			candidate.reason = releaseReasonMemoryPressure
-			if lru.Len() < limit {
+			if lru.Len() < lruBudget {
 				lru.Push(candidate)
-			} else if candidate.lastActiveAt.Before(lru.Peek().lastActiveAt) {
+			} else if candidate.lastActiveUnixNanos < lru.Peek().lastActiveUnixNanos {
 				lru.Pop()
 				lru.Push(candidate)
 			}
 		}
 	}
+	firstLRU := len(candidates)
 	for lru.Len() > 0 {
 		candidates = append(candidates, lru.Pop())
 	}
+	// Oldest candidates get the remaining budget if it shrank during the scan.
+	slices.Reverse(candidates[firstLRU:])
 	m.queueReleases(ctx, candidates)
 }
 
@@ -316,11 +334,22 @@ func (m *collectionUsageManager) pressuredPools(ctx context.Context) map[string]
 	return pressure
 }
 
-func (m *collectionUsageManager) releaseCandidate(ctx context.Context, collectionID int64) (releaseCandidate, time.Duration, bool) {
+func latestReportedActivity(cfg *loadmgr.LoadConfig, feedback *viewfeedback.PlanningSnapshot) int64 {
+	var lastReported int64
+	for _, replica := range cfg.Replicas {
+		if sample, _ := feedback.GetReplicaFeedback(replica.ReplicaID, replica.ResourceGroup); sample != nil {
+			lastReported = max(lastReported, sample.LastAccessUnixNanos)
+		}
+	}
+	return lastReported
+}
+
+func (m *collectionUsageManager) releaseCandidate(ctx context.Context, cfg *loadmgr.LoadConfig, feedback *viewfeedback.PlanningSnapshot) (releaseCandidate, time.Duration, bool) {
+	collectionID := cfg.CollectionID
 	m.mu.Lock()
-	_, releasing := m.releasing[collectionID]
+	_, scheduled := m.releasing[collectionID]
 	m.mu.Unlock()
-	if releasing {
+	if scheduled {
 		return releaseCandidate{}, 0, false
 	}
 	tti, err := m.tti(ctx, collectionID)
@@ -329,20 +358,27 @@ func (m *collectionUsageManager) releaseCandidate(ctx context.Context, collectio
 			mlog.FieldCollectionID(collectionID), mlog.Err(err))
 		return releaseCandidate{}, 0, false
 	}
+	lastReported := latestReportedActivity(cfg, feedback)
 	m.mu.Lock()
-	lastActiveAt, initialized := m.lastActiveAt[collectionID]
+	lastActiveUnixNanos, initialized := m.lastActiveUnixNanos[collectionID]
+	if lastReported > lastActiveUnixNanos {
+		lastActiveUnixNanos = lastReported
+	} else if !initialized {
+		lastActiveUnixNanos = time.Now().UnixNano()
+	}
+	m.lastActiveUnixNanos[collectionID] = lastActiveUnixNanos
 	m.mu.Unlock()
 
-	// Start the TTI timer on the first scan and skip release for this round.
-	if !initialized {
-		m.initializeLastActiveAt(collectionID)
+	// A release may have removed the config before the timer was inserted.
+	if !initialized && !m.s.qviewsRuntime.loadConfigStore.Contains(collectionID) {
+		m.handleLoadConfigChange(collectionID, true)
 		return releaseCandidate{}, 0, false
 	}
-	return releaseCandidate{collectionID: collectionID, lastActiveAt: lastActiveAt, reason: releaseReasonTTI}, tti, true
+	return releaseCandidate{collectionID: collectionID, lastActiveUnixNanos: lastActiveUnixNanos, reason: releaseReasonTTI}, tti, true
 }
 
-func idleFor(lastActiveAt time.Time, tti time.Duration) bool {
-	return tti > 0 && time.Since(lastActiveAt) >= tti
+func idleFor(lastActiveUnixNanos int64, tti time.Duration) bool {
+	return tti > 0 && time.Now().UnixNano()-lastActiveUnixNanos >= tti.Nanoseconds()
 }
 
 func underMemoryPressure(cfg *loadmgr.LoadConfig, pressure map[string]bool) bool {
@@ -354,36 +390,59 @@ func underMemoryPressure(cfg *loadmgr.LoadConfig, pressure map[string]bool) bool
 	return false
 }
 
-func (m *collectionUsageManager) collectionProgress(collectionID int64) loadstatus.Progress {
+func (m *collectionUsageManager) collectionReady(collectionID int64) bool {
 	coll, err := m.s.meta.GetCollectionInfo(collectionID)
 	if err != nil {
-		return loadstatus.Progress{}
+		return false
 	}
 	runtime := m.s.qviewsRuntime
-	return loadstatus.Get(runtime.loadConfigStore, runtime.shardViewRegistry, collectionID, coll.VChannelNames)
+	return loadstatus.Get(runtime.loadConfigStore, runtime.shardViewRegistry, collectionID, coll.VChannelNames).Ready()
 }
 
-// queueReleases keeps scanning independent of release completion.
+// Queue decisions use the scan snapshot. Each worker rechecks activity and
+// current policy before starting the release.
 func (m *collectionUsageManager) queueReleases(ctx context.Context, candidates []releaseCandidate) {
+	lruLimit := paramtable.Get().QueryCoordCfg.AutoReleaseLRUMaxEvictions.GetAsInt()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.enabled || ctx.Err() != nil {
+		return
+	}
 	for _, candidate := range candidates {
-		if _, queued := m.releasing[candidate.collectionID]; !queued {
-			m.releasing[candidate.collectionID] = struct{}{}
-			m.releaseQueue = append(m.releaseQueue, candidate)
+		id := candidate.collectionID
+		if _, loaded := m.lastActiveUnixNanos[id]; !loaded {
+			continue
 		}
+		if _, scheduled := m.releasing[id]; scheduled {
+			continue
+		}
+		if candidate.reason == releaseReasonMemoryPressure {
+			if m.lruReleasesOutstanding >= lruLimit {
+				continue
+			}
+			m.lruReleasesOutstanding++
+		}
+		m.releasing[id] = true
+		m.releaseQueue = append(m.releaseQueue, candidate)
 	}
 	m.dispatchReleasesLocked(ctx)
 }
 
 func (m *collectionUsageManager) dispatchReleasesLocked(ctx context.Context) {
 	limit := paramtable.Get().QueryCoordCfg.AutoReleaseConcurrency.GetAsInt()
-	for m.releasesInFlight < limit && len(m.releaseQueue) > 0 && ctx.Err() == nil {
+	for len(m.releaseQueue) > 0 && m.releasesInFlight < limit && ctx.Err() == nil {
 		candidate := m.releaseQueue[0]
 		m.releaseQueue = m.releaseQueue[1:]
+		if !m.releasing[candidate.collectionID] {
+			m.removeReleaseLocked(candidate)
+			continue
+		}
 		m.releasesInFlight++
 		m.wg.Add(1)
 		go m.runRelease(ctx, candidate)
+	}
+	if len(m.releaseQueue) == 0 {
+		m.releaseQueue = nil
 	}
 }
 
@@ -397,58 +456,41 @@ func (m *collectionUsageManager) runRelease(ctx context.Context, candidate relea
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.removeReleaseLocked(candidate)
 	m.releasesInFlight--
-	delete(m.releasing, candidate.collectionID)
 	m.dispatchReleasesLocked(ctx)
 }
 
 func (m *collectionUsageManager) shouldReleaseQueued(ctx context.Context, candidate releaseCandidate) bool {
+	cfg := m.s.qviewsRuntime.loadConfigStore.GetConfig(candidate.collectionID)
+	if cfg == nil {
+		return false
+	}
 	tti, err := m.tti(ctx, candidate.collectionID)
 	if err != nil || tti < 0 {
 		return false
 	}
-
-	var cfg *loadmgr.LoadConfig
-	if candidate.reason == releaseReasonMemoryPressure {
-		progress := m.collectionProgress(candidate.collectionID)
-		if !progress.Ready() {
-			return false
-		}
-		cfg = progress.Config
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	lastActiveAt, tracked := m.lastActiveAt[candidate.collectionID]
-	if !m.enabled || !tracked {
+	if candidate.reason == releaseReasonMemoryPressure && !m.collectionReady(candidate.collectionID) {
 		return false
 	}
-	if candidate.reason == releaseReasonMemoryPressure {
-		return lastActiveAt.Equal(candidate.lastActiveAt) && underMemoryPressure(cfg, m.pressureSample)
+	reported := latestReportedActivity(cfg, m.s.qviewsRuntime.viewFeedback.GetPlanningSnapshot())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lastActive, tracked := m.lastActiveUnixNanos[candidate.collectionID]
+	if !m.enabled || !tracked || !m.releasing[candidate.collectionID] {
+		return false
 	}
-	return idleFor(lastActiveAt, tti)
+	lastActive = max(lastActive, reported)
+	if candidate.reason == releaseReasonMemoryPressure {
+		return lastActive == candidate.lastActiveUnixNanos && underMemoryPressure(cfg, m.pressureSample)
+	}
+	return idleFor(lastActive, tti)
 }
 
-func (m *collectionUsageManager) initializeLastActiveAt(collectionID int64) {
-	if !m.s.qviewsRuntime.loadConfigStore.Contains(collectionID) {
-		return
-	}
-	m.mu.Lock()
-	if !m.enabled {
-		m.mu.Unlock()
-		return
-	}
-	if _, initialized := m.lastActiveAt[collectionID]; !initialized {
-		m.lastActiveAt[collectionID] = time.Now()
-	}
-	m.mu.Unlock()
-
-	// Remove may finish between the first Contains and recording the timestamp.
-	// In that case its observer may have run before this record was added.
-	if !m.s.qviewsRuntime.loadConfigStore.Contains(collectionID) {
-		m.mu.Lock()
-		delete(m.lastActiveAt, collectionID)
-		m.mu.Unlock()
+func (m *collectionUsageManager) removeReleaseLocked(candidate releaseCandidate) {
+	delete(m.releasing, candidate.collectionID)
+	if candidate.reason == releaseReasonMemoryPressure {
+		m.lruReleasesOutstanding--
 	}
 }
 
@@ -470,16 +512,15 @@ func (m *collectionUsageManager) tti(ctx context.Context, collectionID int64) (t
 
 func (m *collectionUsageManager) autoReleaseCollection(ctx context.Context, collectionID int64, reason collectionReleaseReason) error {
 	schema := m.s.meta.GetCollectionSchema(ctx, collectionID)
-	err := m.s.broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx, &querypb.ReleaseCollectionRequest{
+	released, err := m.s.broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx, &querypb.ReleaseCollectionRequest{
 		CollectionID: collectionID,
-	})
-	if err != nil {
-		return err
+	}, false)
+	if released {
+		mlog.Info(ctx, "broadcast auto release for collection", mlog.String("event", "collection_auto_released"),
+			mlog.FieldCollectionID(collectionID), mlog.FieldDbName(schema.GetDbName()), mlog.FieldCollectionName(schema.GetName()),
+			mlog.String("releaseReason", string(reason)))
 	}
-	mlog.Info(ctx, "broadcast auto release for collection", mlog.String("event", "collection_auto_released"),
-		mlog.FieldCollectionID(collectionID), mlog.FieldDbName(schema.GetDbName()), mlog.FieldCollectionName(schema.GetName()),
-		mlog.String("releaseReason", string(reason)))
-	return nil
+	return err
 }
 
 // collectMemoryUsageByRG reads node memory usage and capacity, independent of

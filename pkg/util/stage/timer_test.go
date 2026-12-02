@@ -47,6 +47,10 @@ func TestOutcome(t *testing.T) {
 		{fmt.Errorf("wrapped: %w", context.DeadlineExceeded), Timeout},
 		{status.Error(codes.Canceled, "cancel"), Canceled},
 		{status.Error(codes.DeadlineExceeded, "timeout"), Timeout},
+		{merr.WrapErrRequestCanceled("operator", "stop"), Canceled},
+		{merr.Error(merr.Status(merr.WrapErrRequestCanceled("operator", "stop"))), Canceled},
+		{merr.ErrSegcoreFollyCancel, Canceled},
+		{merr.Error(merr.Status(merr.ErrSegcoreFollyCancel)), Canceled},
 	} {
 		require.Equal(t, tc.want, Outcome(tc.err))
 	}

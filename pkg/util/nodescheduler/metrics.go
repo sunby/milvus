@@ -19,11 +19,13 @@ package nodescheduler
 import (
 	"context"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // TaskTypeProvider lets wrapper tasks expose the stable task type that should
@@ -46,33 +48,87 @@ func TaskTypeName(task Task) string {
 	return reflect.TypeOf(task).String()
 }
 
+// schedulerMetrics keeps each instance's live gauge contributions so a scheduler
+// created before session registration can move them to its assigned node ID.
+// Observations made before registration keep their original label.
 type schedulerMetrics struct {
-	nodeID string
+	mu          sync.Mutex
+	nodeID      string
+	concurrency int
+	pending     map[string]int
+	running     map[string]int
 }
 
-func newSchedulerMetrics(nodeID string) schedulerMetrics {
-	return schedulerMetrics{nodeID: nodeID}
+func newSchedulerMetrics() *schedulerMetrics {
+	return &schedulerMetrics{
+		nodeID:  paramtable.GetStringNodeID(),
+		pending: make(map[string]int),
+		running: make(map[string]int),
+	}
 }
 
-// Each lane contributes its capacity to the existing per-node gauge.
-func (m schedulerMetrics) adjustConcurrency(delta int) {
+func (m *schedulerMetrics) refreshNodeIDLocked() {
+	nodeID := paramtable.GetStringNodeID()
+	if nodeID == m.nodeID {
+		return
+	}
+	metrics.NodeSchedulerConcurrency.WithLabelValues(m.nodeID).Sub(float64(m.concurrency))
+	metrics.NodeSchedulerConcurrency.WithLabelValues(nodeID).Add(float64(m.concurrency))
+	for taskType, count := range m.pending {
+		metrics.NodeSchedulerPendingTaskCount.WithLabelValues(m.nodeID, taskType).Sub(float64(count))
+		metrics.NodeSchedulerPendingTaskCount.WithLabelValues(nodeID, taskType).Add(float64(count))
+	}
+	for taskType, count := range m.running {
+		metrics.NodeSchedulerRunningTaskCount.WithLabelValues(m.nodeID, taskType).Sub(float64(count))
+		metrics.NodeSchedulerRunningTaskCount.WithLabelValues(nodeID, taskType).Add(float64(count))
+	}
+	m.nodeID = nodeID
+}
+
+func (m *schedulerMetrics) refreshNodeID() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshNodeIDLocked()
+}
+
+func (m *schedulerMetrics) adjustConcurrency(delta int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshNodeIDLocked()
+	m.concurrency += delta
 	metrics.NodeSchedulerConcurrency.WithLabelValues(m.nodeID).Add(float64(delta))
 }
 
-func (m schedulerMetrics) observeEnqueued(taskType string) {
+func (m *schedulerMetrics) observeEnqueued(taskType string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshNodeIDLocked()
+	m.pending[taskType]++
 	metrics.NodeSchedulerPendingTaskCount.WithLabelValues(m.nodeID, taskType).Inc()
 }
 
-func (m schedulerMetrics) observeDequeued(taskType string, queueDuration time.Duration) {
+func (m *schedulerMetrics) observeDequeued(taskType string, queueDuration time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshNodeIDLocked()
+	m.pending[taskType]--
 	metrics.NodeSchedulerPendingTaskCount.WithLabelValues(m.nodeID, taskType).Dec()
 	metrics.NodeSchedulerTaskQueueDurationSeconds.WithLabelValues(m.nodeID, taskType).Observe(queueDuration.Seconds())
 }
 
-func (m schedulerMetrics) observeExecutionStarted(taskType string) {
+func (m *schedulerMetrics) observeExecutionStarted(taskType string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshNodeIDLocked()
+	m.running[taskType]++
 	metrics.NodeSchedulerRunningTaskCount.WithLabelValues(m.nodeID, taskType).Inc()
 }
 
-func (m schedulerMetrics) observeExecutionFinished(taskType, status string, executionDuration time.Duration) {
+func (m *schedulerMetrics) observeExecutionFinished(taskType, status string, executionDuration time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshNodeIDLocked()
+	m.running[taskType]--
 	metrics.NodeSchedulerRunningTaskCount.WithLabelValues(m.nodeID, taskType).Dec()
 	metrics.NodeSchedulerTaskExecutionDurationSeconds.WithLabelValues(m.nodeID, taskType).Observe(executionDuration.Seconds())
 	metrics.NodeSchedulerTaskExecutionTotal.WithLabelValues(m.nodeID, taskType, status).Inc()

@@ -18,12 +18,18 @@ package proxy
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -31,10 +37,13 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // dmlAutoLoadWAL records writes in place of the streaming WAL.
@@ -66,9 +75,10 @@ func (w *dmlAutoLoadWAL) ResolvePChannelInfo(_ context.Context, vchannel string)
 }
 
 type dmlAutoLoadEnv struct {
-	node   *Proxy
-	client *dqlRetryClient
-	wal    *dmlAutoLoadWAL
+	pending sync.WaitGroup
+	node    *Proxy
+	client  *dqlRetryClient
+	wal     *dmlAutoLoadWAL
 }
 
 // Use the real public Proxy entries, DeleteRunner, scheduler, DeleteTask, upsert
@@ -79,7 +89,11 @@ func newDMLAutoLoadEnv(t *testing.T, phase string, autoID bool) *dmlAutoLoadEnv 
 	t.Helper()
 	metacache.MockWriteSchemaForTest(t)
 	node, client := newDQLRetryProxy(t, phase)
-	client.server.retrieved = &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}}
+	ids := []int64{1, 2, 3}
+	client.server.retrieveResult.Ids = &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}}
+	client.server.retrieveResult.FieldsData = []*schemapb.FieldData{
+		testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_Int64, "id", 100, ids),
+	}
 
 	cache := node.metaCache.(*MockCache)
 	schema, err := cache.GetCollectionSchema(node.ctx, "db", "collection")
@@ -106,6 +120,7 @@ func newDMLAutoLoadEnv(t *testing.T, phase string, autoID bool) *dmlAutoLoadEnv 
 
 	queryPre := mockey.Mock((*queryTask).PreExecute).To(func(qt *queryTask, _ context.Context) error {
 		dql.SetQueryReadSchemaForTest(qt, schema)
+		qt.Limit = typeutil.Unlimited
 		qt.CollectionID = 100
 		return nil
 	}).Build()
@@ -153,12 +168,25 @@ var readingWrites = []struct {
 	{name: "partial upsert", write: func(t *testing.T, e *dmlAutoLoadEnv) *milvuspb.MutationResult { return e.upsert(t, true) }},
 }
 
+func TestDMLReadSkipsAutoLoadForReadyCollection(t *testing.T) {
+	for _, tc := range readingWrites {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newDMLAutoLoadEnv(t, "hot", tc.autoID)
+
+			resp := tc.write(t, env)
+
+			require.NoError(t, merr.Error(resp.GetStatus()))
+			env.client.coordinator.AssertNotCalled(t, "EnsureCollectionReady", mock.Anything, mock.Anything)
+			require.EqualValues(t, 1, env.client.server.queries.Load())
+			require.Equal(t, 1, env.wal.calls)
+		})
+	}
+}
+
 func TestDMLReadLoadsUnloadedCollection(t *testing.T) {
 	for _, tc := range readingWrites {
 		t.Run(tc.name, func(t *testing.T) {
-			env := newDMLAutoLoadEnv(t, "", tc.autoID)
-			// The WAL owner has no View for the tenant, so GetQueryPlan answers VIEW_NOT_FOUND.
-			env.client.server.loaded.Store(false)
+			env := newDMLAutoLoadEnv(t, "unloaded", tc.autoID)
 			env.client.expectAutoLoad(t)
 
 			resp := tc.write(t, env)
@@ -166,6 +194,7 @@ func TestDMLReadLoadsUnloadedCollection(t *testing.T) {
 			require.NoError(t, merr.Error(resp.GetStatus()))
 			require.EqualValues(t, 1, env.client.loads.Load())
 			require.EqualValues(t, 1, env.client.checks.Load())
+			require.EqualValues(t, 1, env.client.server.plans.Load())
 			require.EqualValues(t, 1, env.client.server.queries.Load(), "the first read runs after the load finished")
 			require.Equal(t, 1, env.wal.calls)
 		})
@@ -185,7 +214,7 @@ func TestDMLReadRetriesAfterRelease(t *testing.T) {
 				require.NoError(t, merr.Error(resp.GetStatus()))
 				require.True(t, env.client.server.injected.Load())
 				require.EqualValues(t, 1, env.client.loads.Load())
-				require.EqualValues(t, 2, env.client.checks.Load())
+				require.EqualValues(t, 1, env.client.checks.Load())
 				require.Equal(t, 1, env.wal.calls)
 			})
 		}
@@ -235,14 +264,12 @@ func TestDMLDoesNotRetryWrite(t *testing.T) {
 	for _, tc := range readingWrites {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newDMLAutoLoadEnv(t, "", tc.autoID)
-			env.client.expectAutoLoad(t)
 			env.wal.err = merr.Wrap(merr.ErrQueryViewNotReady, "write failed")
 
 			resp := tc.write(t, env)
 
 			require.Error(t, merr.Error(resp.GetStatus()))
 			require.EqualValues(t, 1, env.client.server.queries.Load())
-			require.EqualValues(t, 1, env.client.checks.Load())
 			require.Equal(t, 1, env.wal.calls)
 		})
 	}
@@ -251,8 +278,7 @@ func TestDMLDoesNotRetryWrite(t *testing.T) {
 func TestDMLFailsWhenLoadCannotStart(t *testing.T) {
 	for _, tc := range readingWrites {
 		t.Run(tc.name, func(t *testing.T) {
-			env := newDMLAutoLoadEnv(t, "", tc.autoID)
-			env.client.server.loaded.Store(false)
+			env := newDMLAutoLoadEnv(t, "unloaded", tc.autoID)
 			env.client.coordinator.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).
 				Return(merr.Status(merr.WrapErrIndexNotFoundForCollection("collection")), nil).Once()
 
@@ -267,7 +293,6 @@ func TestDMLFailsWhenLoadCannotStart(t *testing.T) {
 
 func TestExpressionDeleteWritesTheRowsItRead(t *testing.T) {
 	env := newDMLAutoLoadEnv(t, "", false)
-	env.client.expectAutoLoad(t)
 
 	resp := env.delete(t, "id > 0")
 
@@ -286,4 +311,131 @@ func TestInvalidExpressionDeleteDoesNotLoad(t *testing.T) {
 	require.Error(t, merr.Error(resp.GetStatus()))
 	require.Zero(t, env.client.server.plans.Load())
 	require.Zero(t, env.wal.calls)
+}
+
+// addReadyDMLCollection adds an independent, non-AutoID collection, whose full
+// upsert needs no read. The actual DML queue and Upsert PreExecute remain in use.
+func addReadyDMLCollection(t *testing.T, env *dmlAutoLoadEnv) {
+	t.Helper()
+	cache := env.node.metaCache.(*MockCache)
+	original, err := cache.GetCollectionSchema(env.node.ctx, "db", "collection")
+	require.NoError(t, err)
+	collection := proto.Clone(original.CollectionSchema).(*schemapb.CollectionSchema)
+	collection.Name = "ready"
+	for _, field := range collection.Fields {
+		field.AutoID = false
+	}
+	schema, err := newSchemaInfo(collection)
+	require.NoError(t, err)
+	cache.EXPECT().GetCollectionID(mock.Anything, "db", "ready").Return(int64(200), nil).Maybe()
+	cache.EXPECT().GetCollectionInfo(mock.Anything, "db", "ready", mock.Anything).Return(&collectionInfo{
+		CollID: 200, VChannels: []string{"v1"}, Schema: schema,
+	}, nil).Maybe()
+	cache.EXPECT().GetCollectionSchema(mock.Anything, "db", "ready").Return(schema, nil).Maybe()
+	cache.EXPECT().GetPartitionInfo(mock.Anything, "db", "ready", "").Return(&partitionInfo{Name: "_default", PartitionID: 21}, nil).Maybe()
+	cache.EXPECT().GetPartitionID(mock.Anything, "db", "ready", "_default").Return(int64(21), nil).Maybe()
+	chMgr := env.node.chMgr.(*channelmgr.MockChannelsMgr)
+	chMgr.EXPECT().GetVChannels(int64(200)).Return([]string{"v1"}, nil).Maybe()
+	chMgr.EXPECT().GetChannels(int64(200)).Return([]string{"p1"}, nil).Maybe()
+}
+
+func startDMLUpsert(ctx context.Context, env *dmlAutoLoadEnv, collection string, partial bool) <-chan *commonpb.Status {
+	done := make(chan *commonpb.Status, 1)
+	env.pending.Add(1)
+	go func() {
+		defer env.pending.Done()
+		resp, err := env.node.Upsert(ctx, &milvuspb.UpsertRequest{
+			DbName: "db", CollectionName: collection, NumRows: 1, PartialUpdate: partial, FieldsData: autoLoadTestRow(),
+		})
+		if err != nil {
+			done <- merr.Status(err)
+			return
+		}
+		done <- resp.GetStatus()
+	}()
+	return done
+}
+
+func TestDMLReadinessWaitDoesNotBlockOtherCollection(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		for _, phase := range []string{"unloaded", "query"} {
+			for _, outcome := range []string{"ready", "cancel", "deadline"} {
+				t.Run(fmt.Sprintf("partial=%t/%s/%s", partial, phase, outcome), func(t *testing.T) {
+					env := newDMLAutoLoadEnv(t, phase, !partial)
+					addReadyDMLCollection(t, env)
+					waiting, release := make(chan struct{}), make(chan struct{})
+					var once sync.Once
+					t.Cleanup(func() { once.Do(func() { close(release) }) })
+					env.client.coordinator.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).RunAndReturn(
+						func(ctx context.Context, req *querypb.EnsureCollectionReadyRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
+							require.EqualValues(t, 100, req.GetCollectionID())
+							close(waiting)
+							select {
+							case <-release:
+								env.client.server.loaded.Store(true)
+								env.client.publishReplica()
+								return merr.Success(), nil
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
+						}).Once()
+					ctx, cancel := context.WithCancel(env.node.ctx)
+					if outcome == "deadline" {
+						cancel()
+						ctx, cancel = context.WithTimeout(env.node.ctx, time.Second)
+					}
+					defer cancel()
+					t.Cleanup(func() {
+						cancel()
+						once.Do(func() { close(release) })
+						env.pending.Wait()
+						waitDMLQueueIdle(t, env.node)
+					})
+					cold := startDMLUpsert(ctx, env, "collection", partial)
+					awaitAutoLoadSchedulerResult(t, waiting)
+					// MaxTaskNum is one. B must reach its write while A is still
+					// waiting, including a release after A's first admitted read.
+					ready := startDMLUpsert(env.node.ctx, env, "ready", false)
+					require.NoError(t, merr.Error(awaitAutoLoadSchedulerResult(t, ready)))
+					require.Equal(t, 1, env.wal.calls)
+					switch outcome {
+					case "ready":
+						once.Do(func() { close(release) })
+					case "cancel":
+						cancel()
+					}
+					status := awaitAutoLoadSchedulerResult(t, cold)
+					// WaitToFinish may return on ctx.Done before the scheduler
+					// finishes cleanup. Check no write happened after task exit.
+					waitDMLQueueIdle(t, env.node)
+					if outcome == "ready" {
+						require.NoError(t, merr.Error(status))
+						require.Equal(t, 2, env.wal.calls)
+					} else {
+						want := context.Canceled
+						if outcome == "deadline" {
+							want = context.DeadlineExceeded
+						}
+						require.Equal(t, merr.Code(want), status.GetCode())
+						require.Equal(t, 1, env.wal.calls, "a canceled read must never reach the mutation")
+					}
+					if phase == "query" {
+						require.True(t, env.client.server.injected.Load())
+					}
+				})
+			}
+		}
+	}
+}
+
+func waitDMLQueueIdle(t *testing.T, node *Proxy) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		for _, queue := range node.sched.GetMetrics() {
+			if queue.Type == "dml" {
+				return queue.PendingCount == 0 && queue.ExecutingCount == 0
+			}
+		}
+		return false
+	}, time.Second, time.Millisecond)
 }

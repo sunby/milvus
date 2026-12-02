@@ -222,8 +222,8 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 	}
 	defer node.lifetime.Done()
 
-	// check index
-	if len(req.GetIndexInfoList()) == 0 {
+	// check index; a collection with no vector field has nothing that needs one
+	if len(req.GetIndexInfoList()) == 0 && typeutil.HasVectorField(req.GetSchema()) {
 		err := merr.WrapErrIndexNotFoundForCollection(req.GetSchema().GetName())
 		return merr.Status(err), nil
 	}
@@ -537,8 +537,8 @@ func (node *QueryNode) LoadSegments(ctx context.Context, req *querypb.LoadSegmen
 	}
 	defer node.lifetime.Done()
 
-	// check index
-	if len(req.GetIndexInfoList()) == 0 {
+	// check index; a collection with no vector field has nothing that needs one
+	if len(req.GetIndexInfoList()) == 0 && typeutil.HasVectorField(req.GetSchema()) {
 		err := merr.WrapErrIndexNotFoundForCollection(req.GetSchema().GetName())
 		return merr.Status(err), nil
 	}
@@ -642,60 +642,6 @@ func (node *QueryNode) LoadSegments(ctx context.Context, req *querypb.LoadSegmen
 	log.Info(ctx, "load segments done...",
 		mlog.Int64s("segments", lo.Map(loaded, func(s segments.Segment, _ int) int64 { return s.ID() })))
 
-	return merr.Success(), nil
-}
-
-func (node *QueryNode) Prewarm(ctx context.Context, req *querypb.PrewarmRequest) (*commonpb.Status, error) {
-	log := mlog.With(
-		mlog.Int64("collectionID", req.GetCollectionID()),
-		mlog.Int64s("partitionIDs", req.GetPartitionIDs()),
-		mlog.Int64s("segmentIDs", req.GetSegmentIDs()),
-	)
-	log.Info(ctx, "received prewarm request")
-
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
-		return merr.Status(err), nil
-	}
-	defer node.lifetime.Done()
-
-	filters := []segments.SegmentFilter{
-		segments.WithType(segments.SegmentTypeSealed),
-	}
-	if req.GetCollectionID() != 0 {
-		filters = append(filters, segments.SegmentFilterFunc(func(segment segments.Segment) bool {
-			return segment.Collection() == req.GetCollectionID()
-		}))
-	}
-	if len(req.GetPartitionIDs()) > 0 {
-		partitions := typeutil.NewUniqueSet(req.GetPartitionIDs()...)
-		filters = append(filters, segments.SegmentFilterFunc(func(segment segments.Segment) bool {
-			return partitions.Contain(segment.Partition())
-		}))
-	}
-
-	var (
-		loadedSegments []segments.Segment
-		err            error
-	)
-	if len(req.GetSegmentIDs()) > 0 {
-		loadedSegments, err = node.manager.Segment.GetAndPin(req.GetSegmentIDs(), filters...)
-	} else {
-		loadedSegments, err = node.manager.Segment.GetAndPinBy(filters...)
-	}
-	if err != nil {
-		log.Warn(ctx, "failed to pin segments for prewarm", mlog.Err(err))
-		return merr.Status(err), nil
-	}
-	defer node.manager.Segment.Unpin(loadedSegments)
-
-	for _, segment := range loadedSegments {
-		if err := segment.Prewarm(ctx, nil); err != nil {
-			log.Warn(ctx, "failed to prewarm segment", mlog.FieldSegmentID(segment.ID()), mlog.Err(err))
-			return merr.Status(merr.Wrapf(err, "failed to prewarm segment %d", segment.ID())), nil
-		}
-	}
-
-	log.Info(ctx, "prewarm done", mlog.Int("segmentCount", len(loadedSegments)))
 	return merr.Success(), nil
 }
 

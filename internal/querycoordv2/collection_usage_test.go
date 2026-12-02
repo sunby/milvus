@@ -40,9 +40,12 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	walbalance "github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
+	"github.com/milvus-io/milvus/internal/views/coord/viewfeedback"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -80,60 +83,91 @@ func enableAutoReleaseForTest(t *testing.T, scanRoles ...replicateutil.Role) {
 
 func newUsageTestManager(t *testing.T) (*Server, *collectionUsageManager, *mockey.Mocker) {
 	t.Helper()
-	s, _, _ := newReadinessTestServer(t, testPersistedQueryView(100, qviews.ShardID{
+	view := testPersistedQueryView(100, qviews.ShardID{
 		ReplicaID: 1000,
 		VChannel:  usageTestVChannel,
-	}))
-	manager := s.collectionUsage
-	return s, manager, mockAutoRelease(t, manager)
+	})
+	s, _, _ := newReadinessTestServer(t, view)
+	store := s.qviewsRuntime.loadConfigStore
+	cfg := store.GetConfig(100).Clone()
+	cfg.AutoLoad = true
+	require.NoError(t, store.Put(t.Context(), cfg))
+	s.meta = newViewMeta(&metacache.CollectionInfo{ID: 100, VChannelNames: []string{usageTestVChannel}})
+	manager, releaseMock := setupUsageTestManager(t, s, view)
+	return s, manager, releaseMock
 }
 
-func mockAutoRelease(t *testing.T, manager *collectionUsageManager) *mockey.Mocker {
+type usageDataViews []*viewpb.QueryViewOfShard
+
+func (views usageDataViews) RegisterDataViewListener(listener api.DataViewListener) func() {
+	collections := make(map[int64][]*api.ShardDataView)
+	for _, view := range views {
+		meta := view.GetMeta()
+		collections[meta.GetCollectionId()] = append(collections[meta.GetCollectionId()], &api.ShardDataView{VChannel: meta.GetVchannel()})
+	}
+	for id, shards := range collections {
+		listener(id, &api.CollectionDataView{Shards: shards})
+	}
+	return func() {}
+}
+
+func setupUsageTestManager(t *testing.T, s *Server, views ...*viewpb.QueryViewOfShard) (*collectionUsageManager, *mockey.Mocker) {
 	t.Helper()
+	runtime := s.qviewsRuntime
+	runtime.viewFeedback = viewfeedback.New(runtime.loadConfigStore, usageDataViews(views))
+	t.Cleanup(runtime.viewFeedback.Close)
+	broker := meta.NewMockBroker(t)
+	broker.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	s.broker = broker
+	manager := newCollectionUsageManager(s)
 	releaseMock := mockey.Mock((*collectionUsageManager).autoReleaseCollection).Return(nil).Build()
 	t.Cleanup(func() {
 		manager.close()
 		releaseMock.UnPatch()
 	})
-	return releaseMock
+	return manager, releaseMock
 }
 
-func activityTime(manager *collectionUsageManager, collectionID int64) (time.Time, bool) {
+func activityUnixNanos(manager *collectionUsageManager, collectionID int64) (int64, bool) {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
-	lastActiveAt, exists := manager.lastActiveAt[collectionID]
-	return lastActiveAt, exists
+	lastActiveUnixNanos, exists := manager.lastActiveUnixNanos[collectionID]
+	return lastActiveUnixNanos, exists
 }
 
 func setActivityTime(manager *collectionUsageManager, collectionID int64, at time.Time) {
 	manager.mu.Lock()
-	manager.lastActiveAt[collectionID] = at
+	manager.lastActiveUnixNanos[collectionID] = at.UnixNano()
 	manager.mu.Unlock()
 }
 
-func scanAndWait(t *testing.T, manager *collectionUsageManager) {
+func queueTestReleases(t *testing.T, manager *collectionUsageManager, collectionIDs ...int64) {
 	t.Helper()
-	manager.scan(t.Context())
-	waitReleasesDone(t, manager)
+	candidates := make([]releaseCandidate, 0, len(collectionIDs))
+	for _, collectionID := range collectionIDs {
+		store := manager.s.qviewsRuntime.loadConfigStore
+		if !store.Contains(collectionID) {
+			require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{CollectionID: collectionID}))
+		}
+		setActivityTime(manager, collectionID, time.Now().Add(-time.Hour))
+		candidates = append(candidates, releaseCandidate{collectionID: collectionID, reason: releaseReasonTTI})
+	}
+	manager.queueReleases(context.Background(), candidates)
 }
 
-func waitReleasesDone(t *testing.T, manager *collectionUsageManager) {
+func waitForReleases(t *testing.T, manager *collectionUsageManager) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		manager.mu.Lock()
 		defer manager.mu.Unlock()
 		return len(manager.releasing) == 0
-	}, time.Second, time.Millisecond)
+	}, 5*time.Second, time.Millisecond)
 }
 
-func queueIdleReleases(ctx context.Context, manager *collectionUsageManager, collectionIDs ...int64) {
-	candidates := make([]releaseCandidate, 0, len(collectionIDs))
-	for _, collectionID := range collectionIDs {
-		lastActiveAt := time.Now().Add(-20 * time.Second)
-		setActivityTime(manager, collectionID, lastActiveAt)
-		candidates = append(candidates, releaseCandidate{collectionID: collectionID, lastActiveAt: lastActiveAt, reason: releaseReasonTTI})
-	}
-	manager.queueReleases(ctx, candidates)
+func scanAndWait(t *testing.T, manager *collectionUsageManager) {
+	t.Helper()
+	manager.scan(t.Context())
+	waitForReleases(t, manager)
 }
 
 func setUsageParameter(t *testing.T, item *paramtable.ParamItem, value string) {
@@ -158,6 +192,7 @@ func newLRUUsageManager(t *testing.T, count int, scanRoles ...replicateutil.Role
 		replicaID := id * 10
 		require.NoError(t, store.Put(ctx, &loadmgr.LoadConfig{
 			CollectionID: id,
+			AutoLoad:     true,
 			Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: replicaID, ResourceGroup: "pool"}},
 		}))
 		views = append(views, testPersistedQueryView(id, qviews.ShardID{ReplicaID: replicaID, VChannel: channel}))
@@ -165,17 +200,13 @@ func newLRUUsageManager(t *testing.T, count int, scanRoles ...replicateutil.Role
 	}
 	s, _ := newReadinessTestServerWithStore(t, store, views...)
 	s.meta = newViewMeta(collections...)
-	manager := s.collectionUsage
-	releaseMock := mockAutoRelease(t, manager)
+	memoryMock := mockey.Mock((*collectionUsageManager).collectMemoryUsageByRG).
+		Return(map[string]collectionMemoryUsage{"pool": {used: 90, total: 100}}).Build()
+	t.Cleanup(func() { memoryMock.UnPatch() })
+	manager, releaseMock := setupUsageTestManager(t, s, views...)
 	for i := 0; i < count; i++ {
 		setActivityTime(manager, int64(100+i), time.Now().Add(-time.Duration(count-i)*time.Second))
 	}
-	memoryMock := mockey.Mock((*collectionUsageManager).collectMemoryUsageByRG).
-		Return(map[string]collectionMemoryUsage{"pool": {used: 90, total: 100}}).Build()
-	t.Cleanup(func() {
-		manager.close()
-		memoryMock.UnPatch()
-	})
 	released := make(chan int64, count*2)
 	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
 		manager.s.qviewsRuntime.loadConfigStore.StopPlanning(id)
@@ -196,7 +227,7 @@ func TestCollectionUsageSkipsSecondaryScanAndResumesOnPromotion(t *testing.T) {
 	require.Empty(t, released)
 
 	// Collection 100 has expired. Collection 101 qualifies only under memory pressure.
-	broker.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, nil).Times(4)
+	broker.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, nil).Twice()
 	scanAndWait(t, manager)
 	require.Equal(t, 1, memoryMock.Times())
 	require.Len(t, released, 2)
@@ -211,34 +242,27 @@ func TestCollectionUsageSkipsScanWhenRoleUnavailable(t *testing.T) {
 	require.Equal(t, 1, getBalancer.Times())
 }
 
-func TestCollectionUsageRefreshesOnEveryDQLAttempt(t *testing.T) {
+func reportCollectionAccess(manager *collectionUsageManager, replicaID int64, channel string, at time.Time) {
+	id := qviews.ShardID{ReplicaID: replicaID, VChannel: channel}
+	manager.s.qviewsRuntime.viewFeedback.OnViewFeedback(qviews.ViewFeedbackWindow{
+		StartUnixNanos: at.Add(-time.Second).UnixNano(),
+		EndUnixNanos:   at.Add(time.Second).UnixNano(),
+		Shards: map[qviews.ShardID]qviews.ViewFeedback{
+			id: {ShardID: id, RequestCount: 1, LastAccessUnixNanos: at.UnixNano()},
+		},
+	})
+}
+
+func TestCollectionUsageExpiresOnFirstScanWithOldFeedback(t *testing.T) {
 	enableAutoReleaseForTest(t)
-	s, manager, releaseMock := newUsageTestManager(t)
+	_, manager, releaseMock := newUsageTestManager(t)
+	now := time.Now()
+	reportCollectionAccess(manager, 1000, usageTestVChannel, now.Add(-20*time.Second))
 	scanAndWait(t, manager)
-	_, exists := activityTime(manager, 100)
+	lastActiveUnixNanos, exists := activityUnixNanos(manager, 100)
 	require.True(t, exists)
-
-	// No request ID or Proxy identity is needed. Repeated attempts and requests
-	// from different Proxies all refresh the same collection timestamp.
-	req := readinessRequest(usageTestVChannel)
-	for i := 0; i < 3; i++ {
-		before := time.Now()
-		status, err := s.EnsureCollectionReady(context.Background(), req)
-		require.NoError(t, merr.CheckRPCCall(status, err))
-		lastActiveAt, _ := activityTime(manager, 100)
-		require.False(t, lastActiveAt.Before(before))
-		scanAndWait(t, manager)
-		require.Zero(t, releaseMock.Times())
-	}
-
-	// There is no end notification. A query which is still running after TTI
-	// does not prevent release and must use the existing DQL retry path.
-	setActivityTime(manager, 100, time.Now().Add(-9*time.Second))
-	scanAndWait(t, manager)
-	require.Zero(t, releaseMock.Times())
-	setActivityTime(manager, 100, time.Now().Add(-10*time.Second))
-	scanAndWait(t, manager)
-	require.Equal(t, 1, releaseMock.Times())
+	require.Equal(t, now.Add(-20*time.Second).UnixNano(), lastActiveUnixNanos)
+	require.Equal(t, 1, releaseMock.Times(), "expired feedback makes the collection eligible on its first scan")
 }
 
 func TestCollectionUsageHotEnableAndScanInterval(t *testing.T) {
@@ -257,7 +281,7 @@ func TestCollectionUsageHotEnableAndScanInterval(t *testing.T) {
 	_, manager, _ := newUsageTestManager(t)
 	manager.start(context.Background())
 	scanAndWait(t, manager)
-	_, exists := activityTime(manager, 100)
+	_, exists := activityUnixNanos(manager, 100)
 	require.False(t, exists, "startup disabled must not initialize activity")
 
 	// Save follows the same cache-invalidation and event-dispatch order as
@@ -267,7 +291,7 @@ func TestCollectionUsageHotEnableAndScanInterval(t *testing.T) {
 	require.Equal(t, time.Minute, params.QueryCoordCfg.AutoReleaseCheckInterval.GetAsDuration(time.Second))
 	require.NoError(t, params.Save(intervalKey, "1"))
 	require.Eventually(t, func() bool {
-		_, exists := activityTime(manager, 100)
+		_, exists := activityUnixNanos(manager, 100)
 		return exists
 	}, 5*time.Second, 10*time.Millisecond, "the new interval must replace the 60-second startup timer")
 
@@ -275,7 +299,7 @@ func TestCollectionUsageHotEnableAndScanInterval(t *testing.T) {
 	require.NoError(t, params.Save(enabledKey, "false"))
 	require.NoError(t, params.Save(enabledKey, "true"))
 	require.Never(t, func() bool {
-		_, exists := activityTime(manager, 100)
+		_, exists := activityUnixNanos(manager, 100)
 		return exists
 	}, 1500*time.Millisecond, 10*time.Millisecond, "increasing the interval must also reset the timer")
 	manager.close()
@@ -296,32 +320,29 @@ func TestCollectionUsageFeatureGatesClearActivityAndRestartTTI(t *testing.T) {
 		t.Run(gate.name, func(t *testing.T) {
 			enableAutoReleaseForTest(t)
 			require.NoError(t, params.Save(gate.key, "false"))
-			s, manager, releaseMock := newUsageTestManager(t)
+			_, manager, releaseMock := newUsageTestManager(t)
 			scanAndWait(t, manager)
-			_, exists := activityTime(manager, 100)
+			_, exists := activityUnixNanos(manager, 100)
 			require.False(t, exists)
 
 			require.NoError(t, params.Save(gate.key, "true"))
 			scanAndWait(t, manager)
-			_, exists = activityTime(manager, 100)
+			_, exists = activityUnixNanos(manager, 100)
 			require.True(t, exists)
 			setActivityTime(manager, 100, time.Now().Add(-10*time.Second))
 
 			require.NoError(t, params.Save(gate.key, "false"))
-			_, exists = activityTime(manager, 100)
+			_, exists = activityUnixNanos(manager, 100)
 			require.False(t, exists)
-			status, err := s.EnsureCollectionReady(context.Background(), readinessRequest(usageTestVChannel))
-			require.NoError(t, merr.CheckRPCCall(status, err))
-			_, exists = activityTime(manager, 100)
-			require.False(t, exists, "disabled DQL must not recreate activity")
 			scanAndWait(t, manager)
 			require.Zero(t, releaseMock.Times())
 
 			require.NoError(t, params.Save(gate.key, "true"))
 			scanAndWait(t, manager)
-			lastActiveAt, exists := activityTime(manager, 100)
+			lastActiveUnixNanos, exists := activityUnixNanos(manager, 100)
 			require.True(t, exists)
-			require.WithinDuration(t, time.Now(), lastActiveAt, time.Second)
+			require.GreaterOrEqual(t, lastActiveUnixNanos, time.Now().Add(-time.Second).UnixNano())
+			require.LessOrEqual(t, lastActiveUnixNanos, time.Now().UnixNano())
 			require.Zero(t, releaseMock.Times())
 		})
 	}
@@ -341,40 +362,29 @@ func TestCollectionUsageHotTTIAppliesToScan(t *testing.T) {
 	require.NoError(t, params.Save(key, "5"))
 	scanAndWait(t, manager)
 	require.Equal(t, 1, releaseMock.Times(), "shortening TTI must use the existing timestamp")
-	lastActiveAt, _ := activityTime(manager, 100)
-	require.Equal(t, initial, lastActiveAt, "changing TTI must not reset activity")
+	lastActiveUnixNanos, _ := activityUnixNanos(manager, 100)
+	require.Equal(t, initial.UnixNano(), lastActiveUnixNanos, "changing TTI must not reset activity")
 }
 
 func TestCollectionUsageUsesDifferentCollectionTTIs(t *testing.T) {
-	enableAutoReleaseForTest(t)
-	s, manager, releaseMock := newUsageTestManager(t)
-	for _, id := range []int64{200, 300, 400} {
-		cfg := s.qviewsRuntime.loadConfigStore.Get(100).Config.Clone()
-		cfg.CollectionID = id
-		cfg.Replicas[0].ReplicaID = id * 10
-		require.NoError(t, s.qviewsRuntime.loadConfigStore.Put(context.Background(), cfg))
-	}
+	manager, released, _, memoryMock := newLRUUsageManager(t, 4)
+	memoryMock.Return(nil)
+	setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseTTISeconds, "10")
 	broker := meta.NewMockBroker(t)
 	broker.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, id int64) ([]*commonpb.KeyValuePair, error) {
-		values := map[int64]string{100: "20", 200: "5", 300: "-1"}
+		values := map[int64]string{100: "20", 101: "5", 102: "-1"}
 		if value, ok := values[id]; ok {
 			return []*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: value}}, nil
 		}
 		return nil, nil
 	})
 	manager.s.broker = broker
-	scanAndWait(t, manager)
-	for _, id := range []int64{100, 200, 300, 400} {
+	for id := int64(100); id <= 103; id++ {
 		setActivityTime(manager, id, time.Now().Add(-11*time.Second))
 	}
-	released := make(chan int64, 4)
-	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
-		released <- id
-		return nil
-	})
 	scanAndWait(t, manager)
 	require.Len(t, released, 2)
-	require.ElementsMatch(t, []int64{200, 400}, []int64{<-released, <-released})
+	require.ElementsMatch(t, []int64{101, 103}, []int64{<-released, <-released})
 }
 
 func TestCollectionUsageDynamicCollectionTTI(t *testing.T) {
@@ -403,17 +413,18 @@ func TestCollectionUsageDynamicCollectionTTI(t *testing.T) {
 		} else {
 			require.Equal(t, before, releaseMock.Times())
 		}
-		lastActiveAt, _ := activityTime(manager, 100)
-		require.Equal(t, initial, lastActiveAt, "changing or deleting a property must not reset activity")
+		lastActiveUnixNanos, _ := activityUnixNanos(manager, 100)
+		require.Equal(t, initial.UnixNano(), lastActiveUnixNanos, "changing or deleting a property must not reset activity")
 		require.Equal(t, configVersion, s.qviewsRuntime.loadConfigStore.GetConfigVersion(100))
 	}
 	properties = []*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: "-1"}}
-	manager.touch(100)
-	lastActiveAt, _ := activityTime(manager, 100)
-	require.True(t, lastActiveAt.After(initial), "DQL must still refresh activity while auto release is disabled for this collection")
+	reportCollectionAccess(manager, 1000, usageTestVChannel, time.Now())
+	manager.scan(t.Context())
+	lastActiveUnixNanos, _ := activityUnixNanos(manager, 100)
+	require.Greater(t, lastActiveUnixNanos, initial.UnixNano(), "SN feedback must still refresh activity while auto release is disabled for this collection")
 	properties = []*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: "5"}}
 	scanAndWait(t, manager)
-	require.Equal(t, 1, releaseMock.Times(), "enabling auto release must respect the latest DQL activity")
+	require.Equal(t, 1, releaseMock.Times(), "enabling auto release must respect the latest reported activity")
 }
 
 func TestCollectionUsageInvalidTTIFallsBackToGlobalTTI(t *testing.T) {
@@ -425,7 +436,7 @@ func TestCollectionUsageInvalidTTIFallsBackToGlobalTTI(t *testing.T) {
 			broker := meta.NewMockBroker(t)
 			broker.EXPECT().GetCollectionProperties(mock.Anything, int64(100)).Return(
 				[]*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: value}}, nil,
-			).Times(3) // two scans and a dispatch-time recheck
+			).Times(2) // one lookup per scan
 			manager.s.broker = broker
 
 			setActivityTime(manager, 100, time.Now().Add(-5*time.Second))
@@ -436,8 +447,8 @@ func TestCollectionUsageInvalidTTIFallsBackToGlobalTTI(t *testing.T) {
 			setActivityTime(manager, 100, initial)
 			scanAndWait(t, manager)
 			require.Equal(t, 1, releaseMock.Times(), "invalid TTI must allow release after the global idle TTI")
-			lastActiveAt, _ := activityTime(manager, 100)
-			require.Equal(t, initial, lastActiveAt, "falling back to the global TTI must not reset activity")
+			lastActiveUnixNanos, _ := activityUnixNanos(manager, 100)
+			require.Equal(t, initial.UnixNano(), lastActiveUnixNanos, "falling back to the global TTI must not reset activity")
 		})
 	}
 }
@@ -462,8 +473,8 @@ func TestCollectionUsageSkipsUnavailableMetadata(t *testing.T) {
 			manager.s.broker = broker
 			scanAndWait(t, manager)
 			require.Zero(t, releaseMock.Times(), "a failed lookup must not fall back to the global TTI and release")
-			lastActiveAt, _ := activityTime(manager, 100)
-			require.Equal(t, initial, lastActiveAt)
+			lastActiveUnixNanos, _ := activityUnixNanos(manager, 100)
+			require.Equal(t, initial.UnixNano(), lastActiveUnixNanos)
 		})
 	}
 }
@@ -483,142 +494,156 @@ func TestCollectionUsageReadsLoadedPropertiesOnEveryScan(t *testing.T) {
 	require.Zero(t, releaseMock.Times())
 }
 
-func TestCollectionUsageEnsureRefreshesOnEntryAndReady(t *testing.T) {
-	for _, scenario := range []string{"ready", "canceled"} {
-		t.Run(scenario, func(t *testing.T) {
-			ready := scenario == "ready"
-			enableAutoReleaseForTest(t)
-			s, _, syncer := newReadinessTestServer(t, testPersistedQueryView(100, qviews.ShardID{
-				ReplicaID: 1000, VChannel: usageTestVChannel,
-			}))
-			manager := s.collectionUsage
-			manager.initializeLastActiveAt(100)
-			initial := time.Now().Add(-20 * time.Second)
-			setActivityTime(manager, 100, initial)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			second := "by-dev-rootcoord-dml_100v1"
-			result := make(chan error, 1)
-			go func() {
-				result <- s.ensureCollectionReady(ctx, readinessRequest(usageTestVChannel, second))
-			}()
-			assertReadinessBlocked(t, result)
-			lastActiveAt, _ := activityTime(manager, 100)
-			require.True(t, lastActiveAt.After(initial), "every Ensure attempt refreshes activity before waiting")
-			initial = lastActiveAt
-			beforeReady := time.Now()
-			if ready {
-				shardID := qviews.ShardID{ReplicaID: 1000, VChannel: second}
-				builder := qviews.NewQueryViewAtCoordBuilder(1000, &viewpb.DataViewOfCollection{
-					CollectionId: 100, DataVersion: &viewpb.DataVersion{StreamingVersion: 1},
-					Shards: []*viewpb.DataViewOfShard{{Vchannel: second}},
-				}, second).SetLoadInfoVersion(s.qviewsRuntime.loadConfigStore.GetConfigVersion(100))
-				require.NoError(t, s.qviewsRuntime.shardViewRegistry.Ensure(shardID).AddPreparing(ctx, builder))
-				preparing := receiveReadinessSync(t, syncer, qviews.QueryViewStatePreparing)
-				readyView := preparing.View.IntoProto()
-				readyView.Meta.State = viewpb.QueryViewState_QueryViewStateReady
-				preparing.OnSyncResponse(qviews.NewQueryViewAtWorkNodeFromProto(readyView))
-				up := receiveReadinessSync(t, syncer, qviews.QueryViewStateUp)
-				up.OnSyncResponse(up.View)
-			} else {
-				cancel()
-			}
-			select {
-			case err := <-result:
-				if ready {
-					require.NoError(t, err)
-				} else {
-					require.ErrorIs(t, err, context.Canceled)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("readiness wait did not finish")
-			}
-			lastActiveAt, _ = activityTime(manager, 100)
-			if ready {
-				require.False(t, lastActiveAt.Before(beforeReady), "refresh must use the ready time, not the wait start")
-			} else {
-				require.Equal(t, initial, lastActiveAt, "canceled wait must not refresh activity")
-			}
-		})
-	}
-}
-
-func TestCollectionUsageInitializesFromRecoveredLoadConfig(t *testing.T) {
+func TestCollectionUsageStartsTTIOnFirstReadyScan(t *testing.T) {
 	enableAutoReleaseForTest(t)
-	s, _, _ := newReadinessTestServer(t)
-	manager := s.collectionUsage
-	req := readinessRequest(usageTestVChannel)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	view := testPersistedQueryView(100, qviews.ShardID{
+		ReplicaID: 1000, VChannel: usageTestVChannel,
+	})
+	s, _, syncer := newReadinessTestServer(t, view)
+	runtime := s.qviewsRuntime
+	cfg := runtime.loadConfigStore.GetConfig(100).Clone()
+	cfg.AutoLoad = true
+	require.NoError(t, runtime.loadConfigStore.Put(t.Context(), cfg))
+	second := "by-dev-rootcoord-dml_100v1"
+	s.meta = newViewMeta(&metacache.CollectionInfo{ID: 100, VChannelNames: []string{usageTestVChannel, second}})
+	manager, releaseMock := setupUsageTestManager(t, s, view)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	status, err := s.EnsureCollectionReady(ctx, req)
-	require.NoError(t, err)
-	require.Equal(t, merr.TimeoutCode, status.GetCode())
-	before := time.Now()
+	result := make(chan error, 1)
+	go func() { result <- s.ensureCollectionReady(ctx, readinessRequest(usageTestVChannel, second)) }()
+	assertReadinessBlocked(t, result)
 	scanAndWait(t, manager)
-	lastActiveAt, exists := activityTime(manager, 100)
-	require.True(t, exists, "a load config starts the idle timer without a readiness RPC")
-	require.False(t, lastActiveAt.Before(before))
+	_, exists := activityUnixNanos(manager, 100)
+	require.False(t, exists, "scanning a loading collection must not start the timer")
+
+	shardID := qviews.ShardID{ReplicaID: 1000, VChannel: second}
+	builder := qviews.NewQueryViewAtCoordBuilder(1000, &viewpb.DataViewOfCollection{
+		CollectionId: 100, DataVersion: &viewpb.DataVersion{StreamingVersion: 1},
+		Shards: []*viewpb.DataViewOfShard{{Vchannel: second}},
+	}, second).SetLoadInfoVersion(runtime.loadConfigStore.GetConfigVersion(100))
+	require.NoError(t, runtime.shardViewRegistry.Ensure(shardID).AddPreparing(ctx, builder))
+	preparing := receiveReadinessSync(t, syncer, qviews.QueryViewStatePreparing)
+	readyView := preparing.View.IntoProto()
+	readyView.Meta.State = viewpb.QueryViewState_QueryViewStateReady
+	preparing.OnSyncResponse(qviews.NewQueryViewAtWorkNodeFromProto(readyView))
+	up := receiveReadinessSync(t, syncer, qviews.QueryViewStateUp)
+	up.OnSyncResponse(up.View)
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("readiness wait did not finish")
+	}
+	_, exists = activityUnixNanos(manager, 100)
+	require.False(t, exists, "Ensure success must not record an access")
+
+	beforeScan := time.Now()
+	scanAndWait(t, manager)
+	lastActiveUnixNanos, exists := activityUnixNanos(manager, 100)
+	require.True(t, exists)
+	require.GreaterOrEqual(t, lastActiveUnixNanos, beforeScan.UnixNano())
+	require.Zero(t, releaseMock.Times())
+
+	reportedAt := beforeScan.Add(-20 * time.Second)
+	reportCollectionAccess(manager, 1000, usageTestVChannel, reportedAt)
+	scanAndWait(t, manager)
+	current, _ := activityUnixNanos(manager, 100)
+	require.Equal(t, lastActiveUnixNanos, current, "an older SQN report must not move the timer backward")
+	require.Zero(t, releaseMock.Times())
+
+	reportedAt = time.Now()
+	reportCollectionAccess(manager, 1000, usageTestVChannel, reportedAt)
+	scanAndWait(t, manager)
+	lastActiveUnixNanos, _ = activityUnixNanos(manager, 100)
+	require.Equal(t, reportedAt.UnixNano(), lastActiveUnixNanos, "a newer SQN report advances the timer")
+	require.Zero(t, releaseMock.Times())
 }
 
-func TestCollectionUsageCleansReleasedCollectionAndRestartsTTI(t *testing.T) {
+func TestCollectionUsageClearsActivityWhenReleaseOverlapsScan(t *testing.T) {
 	enableAutoReleaseForTest(t)
 	s, manager, releaseMock := newUsageTestManager(t)
-	scanAndWait(t, manager)
-	config := s.qviewsRuntime.loadConfigStore.Get(100).Config.Clone()
+	store := s.qviewsRuntime.loadConfigStore
+	config := store.GetConfig(100).Clone()
 	setActivityTime(manager, 100, time.Now().Add(-20*time.Second))
-	s.qviewsRuntime.loadConfigStore.StopPlanning(100)
-	require.NoError(t, s.qviewsRuntime.loadConfigStore.Remove(context.Background(), 100))
-	_, exists := activityTime(manager, 100)
-	require.False(t, exists)
+	broker := meta.NewMockBroker(t)
+	broker.EXPECT().GetCollectionProperties(mock.Anything, int64(100)).RunAndReturn(func(context.Context, int64) ([]*commonpb.KeyValuePair, error) {
+		// The scan has read the load config and readiness when release clears them.
+		store.StopPlanning(100)
+		_, exists := activityUnixNanos(manager, 100)
+		require.False(t, exists, "release clears the existing activity record")
+		return nil, nil
+	}).Once()
+	s.broker = broker
 
-	// A late query touch cannot recreate a released collection's activity.
-	manager.touch(100)
-	_, exists = activityTime(manager, 100)
-	require.False(t, exists)
+	manager.scan(t.Context())
+	_, exists := activityUnixNanos(manager, 100)
+	require.False(t, exists, "the scan must not leave activity for a released collection")
+	require.NoError(t, store.Remove(t.Context(), 100))
 
-	require.NoError(t, s.qviewsRuntime.loadConfigStore.Put(context.Background(), config))
-	before := time.Now()
+	require.NoError(t, store.Put(t.Context(), config))
 	scanAndWait(t, manager)
-	lastActiveAt, exists := activityTime(manager, 100)
-	require.True(t, exists)
-	require.False(t, lastActiveAt.Before(before))
+	_, exists = activityUnixNanos(manager, 100)
+	require.False(t, exists, "a fresh load must become ready before starting a new timer")
 	require.Zero(t, releaseMock.Times())
 }
 
 func TestCollectionUsageLRUDefaultBatchSelectsOldest64(t *testing.T) {
 	manager, released, _, _ := newLRUUsageManager(t, 70)
+	reportCollectionAccess(manager, 1000, usageTestVChannel, time.Now())
 	scanAndWait(t, manager)
 	require.Len(t, released, 64)
-	for id := int64(100); id < 164; id++ {
+	require.True(t, manager.s.qviewsRuntime.loadConfigStore.Contains(100), "recent SN feedback protects the oldest baseline")
+	for id := int64(101); id < 165; id++ {
 		require.False(t, manager.s.qviewsRuntime.loadConfigStore.Contains(id))
 	}
-	for id := int64(164); id < 170; id++ {
+	for id := int64(165); id < 170; id++ {
 		require.True(t, manager.s.qviewsRuntime.loadConfigStore.Contains(id))
 	}
 }
 
-func TestCollectionUsageLRUSkipsLoadingCollections(t *testing.T) {
-	manager, released, _, _ := newLRUUsageManager(t, 3)
-	store := manager.s.qviewsRuntime.loadConfigStore
-	cfg := store.Get(101).Config.Clone()
-	cfg.AutoLoad = true
+func TestCollectionUsagePicksLatestReplicaFeedback(t *testing.T) {
+	manager, _, _, _ := newLRUUsageManager(t, 2)
+	runtime := manager.s.qviewsRuntime
+	store := runtime.loadConfigStore
+	cfg := store.GetConfig(100).Clone()
+	cfg.Replicas = append(cfg.Replicas, &loadmgr.ReplicaAssignment{ReplicaID: 999, ResourceGroup: "another-pool"})
 	require.NoError(t, store.Put(t.Context(), cfg))
-	// Two collections still need a shard to finish loading. One was loaded
-	// explicitly and the other was loaded by a query.
+	// Release selection compares collection-level activity across all replicas,
+	// including a recent query served outside the pressured pool.
+	now := time.Now()
+	reportCollectionAccess(manager, 1000, usageTestVChannel, now.Add(-time.Second))
+	reportCollectionAccess(manager, 999, usageTestVChannel, now)
+	candidate, _, ok := manager.releaseCandidate(t.Context(), store.GetConfig(100), runtime.viewFeedback.GetPlanningSnapshot())
+	require.True(t, ok)
+	require.Equal(t, now.UnixNano(), candidate.lastActiveUnixNanos)
+}
+
+func TestCollectionUsageReleasesReadyManualAndAutoCollections(t *testing.T) {
+	manager, released, _, _ := newLRUUsageManager(t, 4)
+	store := manager.s.qviewsRuntime.loadConfigStore
+	for _, id := range []int64{100, 103} {
+		cfg := store.GetConfig(id).Clone()
+		cfg.AutoLoad = false
+		require.NoError(t, store.Put(t.Context(), cfg))
+	}
 	manager.s.meta = newViewMeta(
-		&metacache.CollectionInfo{ID: 100, VChannelNames: []string{usageTestVChannel, "by-dev-rootcoord-dml_100v1"}},
+		&metacache.CollectionInfo{ID: 100, VChannelNames: []string{usageTestVChannel}},
 		&metacache.CollectionInfo{ID: 101, VChannelNames: []string{"by-dev-rootcoord-dml_101v0", "by-dev-rootcoord-dml_101v1"}},
 		&metacache.CollectionInfo{ID: 102, VChannelNames: []string{"by-dev-rootcoord-dml_102v0"}},
+		&metacache.CollectionInfo{ID: 103, VChannelNames: []string{"by-dev-rootcoord-dml_103v0"}},
 	)
-	setActivityTime(manager, 100, time.Now().Add(-time.Minute))
-	setActivityTime(manager, 101, time.Now().Add(-time.Minute))
+	setActivityTime(manager, 100, time.Now().Add(-2*time.Hour))
+	setActivityTime(manager, 101, time.Now().Add(-2*time.Hour))
+	delete(manager.lastActiveUnixNanos, 102)
+	broker := meta.NewMockBroker(t)
+	broker.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, nil)
+	manager.s.broker = broker
 
 	scanAndWait(t, manager)
 
-	require.Len(t, released, 1)
-	require.EqualValues(t, 102, <-released)
-	require.True(t, store.Contains(100))
-	require.True(t, store.Contains(101))
+	require.Len(t, released, 3)
+	require.ElementsMatch(t, []int64{100, 102, 103}, []int64{<-released, <-released, <-released})
+	require.True(t, store.Contains(101), "a collection that is still loading must be kept")
 }
 
 func TestCollectionUsageLRUHysteresisAndDynamicParameters(t *testing.T) {
@@ -666,62 +691,88 @@ func TestCollectionUsageTTIDoesNotConsumeLRUQuota(t *testing.T) {
 	require.True(t, manager.s.qviewsRuntime.loadConfigStore.Contains(101))
 }
 
-func TestCollectionUsageQueuedLRURevalidatesBeforeRelease(t *testing.T) {
-	for _, change := range []string{"queried", "exempted", "load withdrawn", "pressure ended", "missing sample", "still eligible"} {
-		t.Run(change, func(t *testing.T) {
-			manager, released, releaseMock, memoryMock := newLRUUsageManager(t, 2)
-			setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseConcurrency, "1")
-			setActivityTime(manager, 100, time.Now().Add(-2*time.Hour))
+func TestCollectionUsageBoundsLRUReleasesAcrossScans(t *testing.T) {
+	manager, released, releaseMock, memoryMock := newLRUUsageManager(t, 5)
+	params := &paramtable.Get().QueryCoordCfg
+	setUsageParameter(t, &params.AutoReleaseConcurrency, "1")
+	setUsageParameter(t, &params.AutoReleaseLRUMaxEvictions, "2")
+	gate := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(unblock)
+	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+		<-gate
+		manager.s.qviewsRuntime.loadConfigStore.StopPlanning(id)
+		released <- id
+		return nil
+	})
 
-			var exempted atomic.Bool
-			broker := meta.NewMockBroker(t)
-			broker.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, id int64) ([]*commonpb.KeyValuePair, error) {
-				if id == 101 && exempted.Load() {
-					return []*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: "-1"}}, nil
-				}
-				return nil, nil
-			}).Maybe()
-			manager.s.broker = broker
+	manager.scan(t.Context())
+	// One LRU release is running and one is queued. Another scan can
+	// enqueue the expired TTI collection but has no LRU capacity.
+	setActivityTime(manager, 104, time.Now().Add(-2*time.Hour))
+	manager.scan(t.Context())
+	memoryMock.Return(map[string]collectionMemoryUsage{"pool": {used: 80, total: 100}})
+	manager.scan(t.Context())
 
-			first := make(chan struct{})
-			var once sync.Once
-			unblock := func() { once.Do(func() { close(first) }) }
-			t.Cleanup(unblock)
-			releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
-				if id == 100 {
-					<-first
-				}
-				released <- id
-				return nil
-			})
+	unblock()
+	waitForReleases(t, manager)
+	require.Len(t, released, 3)
+	require.ElementsMatch(t, []int64{100, 101, 104}, []int64{<-released, <-released, <-released})
 
-			manager.scan(t.Context())
-			require.Empty(t, released)
-			switch change {
-			case "queried":
-				manager.touch(101)
-			case "exempted":
-				exempted.Store(true)
-			case "load withdrawn":
-				manager.s.qviewsRuntime.loadConfigStore.StopPlanning(101)
-			case "pressure ended":
-				memoryMock.Return(map[string]collectionMemoryUsage{"pool": {used: 80, total: 100}})
-				manager.scan(t.Context())
-			case "missing sample":
-				memoryMock.Return(map[string]collectionMemoryUsage{})
-				manager.scan(t.Context())
-			}
-			unblock()
-			waitReleasesDone(t, manager)
-			require.NotEmpty(t, released)
-			require.EqualValues(t, 100, <-released)
-			if change == "still eligible" {
-				require.Len(t, released, 1)
-				require.EqualValues(t, 101, <-released)
-			}
-			require.Empty(t, released)
+	memoryMock.Return(map[string]collectionMemoryUsage{"pool": {used: 90, total: 100}})
+	// A limit change during selection leaves room for only the oldest candidate.
+	broker := meta.NewMockBroker(t)
+	broker.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).
+		RunAndReturn(func(context.Context, int64) ([]*commonpb.KeyValuePair, error) {
+			return nil, paramtable.Get().Save(params.AutoReleaseLRUMaxEvictions.Key, "1")
 		})
-	}
+	manager.s.broker = broker
+	scanAndWait(t, manager)
+	require.Len(t, released, 1)
+	require.EqualValues(t, 102, <-released)
+	scanAndWait(t, manager)
+	require.Len(t, released, 1)
+	require.EqualValues(t, 103, <-released)
+}
+
+func TestCollectionUsageRevalidatesQueuedBatch(t *testing.T) {
+	manager, released, releaseMock, memoryMock := newLRUUsageManager(t, 5)
+	params := &paramtable.Get().QueryCoordCfg
+	setUsageParameter(t, &params.AutoReleaseConcurrency, "1")
+	setUsageParameter(t, &params.AutoReleaseLRUMaxEvictions, "2")
+	// 100 and 101 expire by TTI. LRU picks 102 and 103, leaving 104 for the next scan.
+	setActivityTime(manager, 100, time.Now().Add(-2*time.Hour))
+	setActivityTime(manager, 101, time.Now().Add(-2*time.Hour))
+
+	var firstReleaseStarted atomic.Bool
+	memoryMock.To(func(*collectionUsageManager, context.Context) map[string]collectionMemoryUsage {
+		used := uint64(90)
+		if firstReleaseStarted.Load() {
+			used = 80
+		}
+		return map[string]collectionMemoryUsage{"pool": {used: used, total: 100}}
+	})
+	broker := meta.NewMockBroker(t)
+	broker.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, id int64) ([]*commonpb.KeyValuePair, error) {
+		if firstReleaseStarted.Load() && id >= 100 && id <= 103 {
+			return []*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: "-1"}}, nil
+		}
+		return nil, nil
+	})
+	manager.s.broker = broker
+	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+		firstReleaseStarted.Store(true)
+		manager.s.qviewsRuntime.loadConfigStore.StopPlanning(id)
+		released <- id
+		return nil
+	})
+
+	scanAndWait(t, manager)
+	require.Len(t, released, 1)
+	require.Contains(t, []int64{100, 101}, <-released)
+	scanAndWait(t, manager)
+	require.Empty(t, released, "the next scan observes the low watermark")
+	require.True(t, manager.s.qviewsRuntime.loadConfigStore.Contains(104))
 }
 
 func TestCollectionUsageLRUExemptionsAndPoolIsolation(t *testing.T) {
@@ -762,6 +813,31 @@ func TestCollectionUsageLRUMissingMetricsAndInvalidWatermarksPreserveTTI(t *test
 			require.EqualValues(t, 102, <-released)
 		})
 	}
+}
+
+func TestCollectionUsageReleasesManualLoadAfterAcquiringReleaseLock(t *testing.T) {
+	manager, _, releaseMock, _ := newLRUUsageManager(t, 1)
+	releaseMock.UnPatch()
+	store := manager.s.qviewsRuntime.loadConfigStore
+	manual := store.GetConfig(100).Clone()
+	manual.AutoLoad = false
+
+	b := mock_broadcaster.NewMockBroadcastAPI(t)
+	b.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(nil, nil).Once()
+	b.EXPECT().Close().Once()
+	lock := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).To(
+		func(_ *Server, ctx context.Context, _ int64) (broadcaster.BroadcastAPI, error) {
+			// A manual load finishes before the release acquires the lock.
+			require.NoError(t, store.Put(ctx, manual))
+			return b, nil
+		},
+	).Build()
+	defer lock.UnPatch()
+
+	logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "info"})
+	require.NoError(t, manager.autoReleaseCollection(t.Context(), 100, releaseReasonTTI))
+	require.False(t, store.GetConfig(100).AutoLoad)
+	require.Contains(t, logs.String(), "event=collection_auto_released")
 }
 
 func TestCollectionUsageReleaseLogs(t *testing.T) {
@@ -809,6 +885,7 @@ func TestCollectionUsageReleaseLogs(t *testing.T) {
 
 func TestCollectionUsageLRUFailedReleaseCanBeSelectedAgain(t *testing.T) {
 	manager, _, releaseMock, _ := newLRUUsageManager(t, 1)
+	setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseLRUMaxEvictions, "1")
 	var calls atomic.Int32
 	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
 		if calls.Add(1) == 1 {
@@ -952,7 +1029,7 @@ func TestCollectionUsageReleaseConcurrency(t *testing.T) {
 		return nil
 	})
 
-	queueIdleReleases(t.Context(), manager, 1, 2, 3, 4, 5)
+	queueTestReleases(t, manager, 1, 2, 3, 4, 5)
 	for i := 0; i < 2; i++ {
 		select {
 		case <-started:
@@ -966,9 +1043,9 @@ func TestCollectionUsageReleaseConcurrency(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	queueIdleReleases(t.Context(), manager, 1, 2, 3, 4, 5)
+	queueTestReleases(t, manager, 1, 2, 3, 4, 5)
 	releaseAll()
-	waitReleasesDone(t, manager)
+	waitForReleases(t, manager)
 
 	require.EqualValues(t, collections, calls.Load())
 	require.EqualValues(t, 2, maxActive.Load())
@@ -990,12 +1067,195 @@ func TestCollectionUsageSlowReleaseHoldsOnlyItsSlot(t *testing.T) {
 		released.Add(1)
 		return nil
 	})
-	queueIdleReleases(t.Context(), manager, 1)
-	queueIdleReleases(t.Context(), manager, 2, 3)
+	queueTestReleases(t, manager, 1)
+	queueTestReleases(t, manager, 2, 3)
 	require.Eventually(t, func() bool { return released.Load() == 2 }, time.Second, time.Millisecond)
 	unblock()
-	waitReleasesDone(t, manager)
+	waitForReleases(t, manager)
 	require.EqualValues(t, 3, released.Load())
+}
+
+func TestCollectionUsageDiscardsQueuedReleaseAfterReset(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset func(*testing.T, *collectionUsageManager)
+	}{
+		{"collection released and loaded again", func(_ *testing.T, m *collectionUsageManager) {
+			m.handleLoadConfigChange(2, true)
+			setActivityTime(m, 2, time.Now())
+		}},
+		{"auto release disabled and enabled again", func(t *testing.T, _ *collectionUsageManager) {
+			params := paramtable.Get()
+			require.NoError(t, params.Save(params.QueryCoordCfg.AutoReleaseEnabled.Key, "false"))
+			require.NoError(t, params.Save(params.QueryCoordCfg.AutoReleaseEnabled.Key, "true"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enableAutoReleaseForTest(t)
+			setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseConcurrency, "1")
+			_, manager, releaseMock := newUsageTestManager(t)
+			gate := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(gate) })
+			t.Cleanup(unblock)
+			calls := make(chan int64, 2)
+			releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+				calls <- id
+				<-gate
+				return nil
+			})
+			setActivityTime(manager, 1, time.Now())
+			setActivityTime(manager, 2, time.Now())
+			manager.queueReleases(t.Context(), []releaseCandidate{
+				{collectionID: 1, reason: releaseReasonMemoryPressure},
+				{collectionID: 2, reason: releaseReasonMemoryPressure},
+			})
+			tc.reset(t, manager)
+			unblock()
+			waitForReleases(t, manager)
+			require.Len(t, calls, 1)
+			require.EqualValues(t, 1, <-calls)
+			manager.mu.Lock()
+			outstanding := manager.lruReleasesOutstanding
+			manager.mu.Unlock()
+			require.Zero(t, outstanding)
+		})
+	}
+}
+
+func TestCollectionUsageReleaseConcurrencyUpdatesAtDispatch(t *testing.T) {
+	enableAutoReleaseForTest(t)
+	setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseConcurrency, "1")
+	_, manager, releaseMock := newUsageTestManager(t)
+	gates := make(map[int64]chan struct{}, 6)
+	var gateClosers [6]sync.Once
+	for id := int64(1); id <= 6; id++ {
+		gates[id] = make(chan struct{})
+	}
+	unblock := func(id int64) { gateClosers[id-1].Do(func() { close(gates[id]) }) }
+	t.Cleanup(func() {
+		for id := int64(1); id <= 6; id++ {
+			unblock(id)
+		}
+	})
+	started := make(chan int64, 6)
+	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+		started <- id
+		<-gates[id]
+		return nil
+	})
+	next := func() int64 {
+		t.Helper()
+		select {
+		case id := <-started:
+			return id
+		case <-time.After(time.Second):
+			t.Fatal("release task did not start")
+			return 0
+		}
+	}
+	queueTestReleases(t, manager, 1, 2, 3, 4, 5, 6)
+	require.EqualValues(t, 1, next())
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.QueryCoordCfg.AutoReleaseConcurrency.Key, "3"))
+	unblock(1)
+	require.ElementsMatch(t, []int64{2, 3, 4}, []int64{next(), next(), next()})
+	require.NoError(t, params.Save(params.QueryCoordCfg.AutoReleaseConcurrency.Key, "1"))
+	unblock(2)
+	unblock(3)
+	require.Never(t, func() bool { return len(started) > 0 }, 50*time.Millisecond, time.Millisecond)
+	unblock(4)
+	require.EqualValues(t, 5, next())
+	unblock(5)
+	require.EqualValues(t, 6, next())
+	unblock(6)
+	waitForReleases(t, manager)
+}
+
+func TestCollectionUsageCloseCancelsReleasesAndUnblocksScan(t *testing.T) {
+	setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseConcurrency, "1")
+	manager, _, releaseMock, _ := newLRUUsageManager(t, 5)
+	started := make(chan int64, 5)
+	releaseMock.To(func(_ *collectionUsageManager, ctx context.Context, id int64, _ collectionReleaseReason) error {
+		started <- id
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseCheckInterval, "1")
+	manager.start(context.Background())
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("release task did not start")
+	}
+	closed := make(chan struct{})
+	go func() {
+		manager.close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not unblock the scan waiting for the release batch")
+	}
+	require.Empty(t, started, "pending collections must not start releasing during shutdown")
+}
+
+func TestCollectionUsageQueuedLRURevalidatesBeforeRelease(t *testing.T) {
+	for _, change := range []string{"queried", "exempted", "load withdrawn", "pressure ended", "missing sample", "still eligible"} {
+		t.Run(change, func(t *testing.T) {
+			manager, released, releaseMock, memoryMock := newLRUUsageManager(t, 2)
+			setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseConcurrency, "1")
+			setActivityTime(manager, 100, time.Now().Add(-2*time.Hour))
+
+			var exempted atomic.Bool
+			broker := meta.NewMockBroker(t)
+			broker.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, id int64) ([]*commonpb.KeyValuePair, error) {
+				if id == 101 && exempted.Load() {
+					return []*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: "-1"}}, nil
+				}
+				return nil, nil
+			}).Maybe()
+			manager.s.broker = broker
+
+			first := make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(first) }) }
+			t.Cleanup(unblock)
+			releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
+				if id == 100 {
+					<-first
+				}
+				released <- id
+				return nil
+			})
+
+			manager.scan(t.Context())
+			require.Empty(t, released)
+			switch change {
+			case "queried":
+				manager.touch(101)
+			case "exempted":
+				exempted.Store(true)
+			case "load withdrawn":
+				manager.s.qviewsRuntime.loadConfigStore.StopPlanning(101)
+			case "pressure ended":
+				memoryMock.Return(map[string]collectionMemoryUsage{"pool": {used: 80, total: 100}})
+				manager.scan(t.Context())
+			case "missing sample":
+				memoryMock.Return(map[string]collectionMemoryUsage{})
+				manager.scan(t.Context())
+			}
+			unblock()
+			waitForReleases(t, manager)
+			require.NotEmpty(t, released)
+			require.EqualValues(t, 100, <-released)
+			if change == "still eligible" {
+				require.Len(t, released, 1)
+				require.EqualValues(t, 101, <-released)
+			}
+			require.Empty(t, released)
+		})
+	}
 }
 
 func TestCollectionUsageQueuedTTIRevalidatesBeforeRelease(t *testing.T) {
@@ -1025,105 +1285,16 @@ func TestCollectionUsageQueuedTTIRevalidatesBeforeRelease(t *testing.T) {
 				released <- id
 				return nil
 			})
-			queueIdleReleases(t.Context(), manager, 1, 2)
+			queueTestReleases(t, manager, 1, 2)
 			if change == "queried" {
 				manager.touch(2)
 			} else {
 				exempted.Store(true)
 			}
 			unblock()
-			waitReleasesDone(t, manager)
+			waitForReleases(t, manager)
 			require.Len(t, released, 1)
 			require.EqualValues(t, 1, <-released)
 		})
 	}
-}
-
-func TestCollectionUsageReleaseConcurrencyUpdatesOnDispatch(t *testing.T) {
-	enableAutoReleaseForTest(t)
-	params := &paramtable.Get().QueryCoordCfg
-	setUsageParameter(t, &params.AutoReleaseConcurrency, "1")
-	_, manager, releaseMock := newUsageTestManager(t)
-	first := make(chan struct{})
-	rest := make(chan struct{})
-	var firstOnce, restOnce sync.Once
-	unblockFirst := func() { firstOnce.Do(func() { close(first) }) }
-	unblockRest := func() { restOnce.Do(func() { close(rest) }) }
-	t.Cleanup(unblockFirst)
-	t.Cleanup(unblockRest)
-	started := make(chan int64, 3)
-	releaseMock.To(func(_ *collectionUsageManager, _ context.Context, id int64, _ collectionReleaseReason) error {
-		started <- id
-		if id == 1 {
-			<-first
-		} else {
-			<-rest
-		}
-		return nil
-	})
-	queueIdleReleases(t.Context(), manager, 1, 2, 3)
-	require.Eventually(t, func() bool { return len(started) == 1 }, time.Second, time.Millisecond)
-	require.EqualValues(t, 1, <-started)
-	require.NoError(t, paramtable.Get().Save(params.AutoReleaseConcurrency.Key, "2"))
-	unblockFirst()
-	require.Eventually(t, func() bool { return len(started) == 2 }, time.Second, time.Millisecond)
-	require.ElementsMatch(t, []int64{2, 3}, []int64{<-started, <-started})
-	unblockRest()
-	waitReleasesDone(t, manager)
-}
-
-func TestCollectionUsageCloseCancelsReleasesAndUnblocksScan(t *testing.T) {
-	setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseConcurrency, "1")
-	manager, _, releaseMock, _ := newLRUUsageManager(t, 5)
-	started := make(chan int64, 5)
-	releaseMock.To(func(_ *collectionUsageManager, ctx context.Context, id int64, _ collectionReleaseReason) error {
-		started <- id
-		<-ctx.Done()
-		return ctx.Err()
-	})
-	setUsageParameter(t, &paramtable.Get().QueryCoordCfg.AutoReleaseCheckInterval, "1")
-	manager.start(context.Background())
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("release task did not start")
-	}
-	closed := make(chan struct{})
-	go func() {
-		manager.close()
-		close(closed)
-	}()
-	select {
-	case <-closed:
-	case <-time.After(time.Second):
-		t.Fatal("shutdown did not drain the active release")
-	}
-	require.Empty(t, started, "pending collections must not start releasing during shutdown")
-}
-
-func TestCollectionUsageConcurrentTouchAndScan(t *testing.T) {
-	enableAutoReleaseForTest(t)
-	_, manager, _ := newUsageTestManager(t)
-	manager.scan(context.Background())
-	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 100; j++ {
-				manager.touch(100)
-				manager.scan(context.Background())
-			}
-		}()
-	}
-	params := paramtable.Get()
-	key := params.QueryCoordCfg.AutoReleaseEnabled.Key
-	for i := 0; i < 100; i++ {
-		require.NoError(t, params.Save(key, "false"))
-		require.NoError(t, params.Save(key, "true"))
-	}
-	wg.Wait()
-	manager.scan(context.Background())
-	_, exists := activityTime(manager, 100)
-	require.True(t, exists)
 }
