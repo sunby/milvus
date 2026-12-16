@@ -92,7 +92,7 @@ type globalTaskScheduler struct {
 	pendingTasks PriorityQueue
 	// Registration outlives Pop, fencing callbacks during the queue-to-pool handoff.
 	tasks        *typeutil.ConcurrentMap[int64, Task]
-	runningTasks *typeutil.ConcurrentMap[int64, Task]
+	runningIndex *runningTaskIndex
 	localTasks   *typeutil.ConcurrentMap[int64, Task]
 	localWG      sync.WaitGroup
 	execPool     *conc.Pool[struct{}]
@@ -101,18 +101,12 @@ type globalTaskScheduler struct {
 
 	publishSlots chan struct{}
 	publishWG    sync.WaitGroup
-	// Only the check loop reads and advances this cursor.
-	resumeCheckID int64
 
 	// backoffs delays re-dispatch of tasks that failed on a worker. Without
 	// it a task that keeps failing (e.g. its object-storage reads are being
 	// throttled) is re-sent every TaskScheduleInterval (~100ms), which turns
 	// one bad task into a dispatch storm that keeps the store throttled.
-	backoffs *typeutil.ConcurrentMap[int64, *taskBackoff]
-	// nextChecks throttles repeated QueryTaskOnWorker polls while a task remains
-	// InProgress so the 100ms scheduler tick does not hammer DataNodes at ~10 QPS
-	// per running task. Entries are cleared whenever the task leaves runningTasks.
-	nextChecks        *typeutil.ConcurrentMap[int64, time.Time]
+	backoffs          *typeutil.ConcurrentMap[int64, *taskBackoff]
 	queryPollInterval time.Duration
 
 	// localReady indexes pending CoordinatorTasks judged locally completable at
@@ -275,7 +269,7 @@ func (s *globalTaskScheduler) Enqueue(task Task) {
 		task.SetTaskTime(taskcommon.TimeStart, now)
 		s.tasks.Insert(task.GetTaskID(), task)
 		s.metrics.trackRunning(task.GetTaskID(), task.GetTaskType(), state, now)
-		s.runningTasks.Insert(task.GetTaskID(), task)
+		s.runningIndex.Add(task)
 	}
 	mlog.Info(s.ctx, "task enqueued", WrapTaskLog(task)...)
 }
@@ -295,9 +289,8 @@ func (s *globalTaskScheduler) removeTask(taskID int64) {
 	s.localTasks.Remove(taskID)
 	s.removeLocalReady(taskID)
 	s.pendingTasks.Remove(taskID)
-	s.runningTasks.Remove(taskID)
+	s.runningIndex.Remove(taskID)
 	s.backoffs.Remove(taskID)
-	s.nextChecks.Remove(taskID)
 	s.metrics.remove(taskID)
 }
 
@@ -398,7 +391,7 @@ func (s *globalTaskScheduler) enterCheck() bool {
 	return true
 }
 
-func (s *globalTaskScheduler) startPublication(task Task, publish func(), release func()) bool {
+func (s *globalTaskScheduler) startPublication(entry *runningEntry, publish func(), release func()) bool {
 	s.stopMu.RLock()
 	defer s.stopMu.RUnlock()
 	if s.stopped || s.ctx.Err() != nil {
@@ -407,7 +400,7 @@ func (s *globalTaskScheduler) startPublication(task Task, publish func(), releas
 	s.publishWG.Go(func() {
 		defer release()
 		publish()
-		s.finishCheck(task)
+		s.finishCheck(entry)
 	})
 	return true
 }
@@ -593,12 +586,12 @@ func (s *globalTaskScheduler) schedule() {
 					now := time.Now()
 					task.SetTaskTime(taskcommon.TimeStart, now)
 					s.metrics.trackRunning(task.GetTaskID(), task.GetTaskType(), state, now)
-					s.runningTasks.Insert(task.GetTaskID(), task)
+					s.runningIndex.Add(task)
 				case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
 					// CreateTaskOnWorker can drive a task straight to a terminal
 					// state (e.g. missing meta, unhealthy segment, estimation
 					// failure). Such a task leaves the scheduler without ever
-					// entering runningTasks, so check()'s terminal-state cleanup
+					// entering runningIndex, so check()'s terminal-state cleanup
 					// never runs. Drop the backoff entry here; otherwise it would
 					// leak until datacoord restarts and grow without bound under
 					// the very failure storms this backoff exists to relieve.
@@ -790,71 +783,72 @@ func (s *globalTaskScheduler) completeOnCoordinator(task Task, local Coordinator
 }
 
 func (s *globalTaskScheduler) check() {
-	if s.runningTasks.Len() <= 0 {
-		return
-	}
-	s.checkTasks(s.runningTasks.Values())
-}
-
-func (s *globalTaskScheduler) checkTasks(tasks []Task) {
 	if !s.enterCheck() {
 		return
 	}
 	defer s.checkWG.Done()
 
-	now := time.Now()
-	start := 0
-	due := tasks[:0]
-	for _, task := range tasks {
-		id := task.GetTaskID()
-		if id == s.resumeCheckID {
-			start = len(due)
-		}
-		if next, ok := s.nextChecks.Get(id); ok && now.Before(next) {
-			continue
-		}
-		due = append(due, task)
+	avail := cap(s.publishSlots) - len(s.publishSlots)
+	if avail < 0 {
+		avail = 0
 	}
-	if len(due) == 0 {
+	now := time.Now()
+	var (
+		syncStack [32]*runningEntry
+		pubStack  [schedulerConcurrency]*runningEntry
+	)
+	syncEntries, pubEntries, total := s.runningIndex.PopDue(now, avail, syncStack[:0], pubStack[:0])
+	if len(syncEntries) == 0 && len(pubEntries) == 0 {
 		return
 	}
-	mlog.Info(s.ctx, "check running tasks", mlog.Int("num", len(due)), mlog.Int("total", len(tasks)))
+	mlog.Info(s.ctx, "check running tasks",
+		mlog.Int("num", len(syncEntries)+len(pubEntries)),
+		mlog.Int("total", total))
 
-	s.resumeCheckID = 0
-	futures := make([]*conc.Future[struct{}], 0, min(len(due), cap(s.publishSlots)))
-	for i := range due {
-		task := due[(start+i)%len(due)]
-		publisher, async := unwrapScheduledTask(task).(PublishingTask)
-		if async {
-			// Reserve before polling so a full publisher never blocks a check
-			// worker or leaves a fetched result waiting in an unbounded queue.
-			if s.resumeCheckID != 0 {
-				continue
-			}
-			select {
-			case s.publishSlots <- struct{}{}:
-			default:
-				// A stable snapshot can otherwise let the same failing tasks
-				// monopolize every round. Still visit all other task families.
-				s.resumeCheckID = task.GetTaskID()
-				continue
-			}
-		}
+	futures := make([]*conc.Future[struct{}], 0, len(syncEntries)+len(pubEntries))
+	for _, entry := range syncEntries {
+		e := entry
 		future := s.checkPool.Submit(func() (struct{}, error) {
-			if async {
-				s.checkPublishingTask(task, publisher)
+			id := e.id
+			if !s.mu.TryLock(id) {
+				s.runningIndex.RequeueImmediate(e)
 				return struct{}{}, nil
 			}
-			if !s.mu.TryLock(task.GetTaskID()) {
+			defer s.mu.Unlock(id)
+			if !s.runningIndex.IsCurrent(id, e) {
 				return struct{}{}, nil
 			}
-			defer s.mu.Unlock(task.GetTaskID())
-			if s.registered(task) && !s.isStopped() {
-				task.QueryTaskOnWorker(s.cluster)
-				if !s.isStopped() {
-					s.finishCheck(task)
-				}
+			if !s.registered(e.task) {
+				s.runningIndex.Remove(id)
+				return struct{}{}, nil
 			}
+			if s.isStopped() {
+				s.runningIndex.RequeueImmediate(e)
+				return struct{}{}, nil
+			}
+			e.task.QueryTaskOnWorker(s.cluster)
+			if s.isStopped() {
+				s.runningIndex.RequeueImmediate(e)
+				return struct{}{}, nil
+			}
+			s.finishCheck(e)
+			return struct{}{}, nil
+		})
+		futures = append(futures, future)
+	}
+
+	for _, entry := range pubEntries {
+		// Reserve before polling so a full publisher never blocks a check
+		// worker or leaves a fetched result waiting in an unbounded queue.
+		select {
+		case s.publishSlots <- struct{}{}:
+		default:
+			s.runningIndex.RequeueImmediate(entry)
+			continue
+		}
+		e := entry
+		future := s.checkPool.Submit(func() (struct{}, error) {
+			s.checkPublishingEntry(e)
 			return struct{}{}, nil
 		})
 		futures = append(futures, future)
@@ -862,11 +856,12 @@ func (s *globalTaskScheduler) checkTasks(tasks []Task) {
 	_ = conc.BlockOnAll(futures...)
 }
 
-func (s *globalTaskScheduler) checkPublishingTask(task Task, publisher PublishingTask) {
-	id := task.GetTaskID()
+func (s *globalTaskScheduler) checkPublishingEntry(entry *runningEntry) {
+	id := entry.id
 	// A previous round may still be publishing, even with a remover waiting
 	// for the same key. Neither may hold up a shared check worker.
 	if !s.mu.TryLock(id) {
+		s.runningIndex.RequeueImmediate(entry)
 		<-s.publishSlots
 		return
 	}
@@ -874,47 +869,60 @@ func (s *globalTaskScheduler) checkPublishingTask(task Task, publisher Publishin
 		s.mu.Unlock(id)
 		<-s.publishSlots
 	}
-	current, running := s.runningTasks.Get(id)
-	next, _ := s.nextChecks.Get(id)
-	if s.isStopped() || !running || current != task || !s.registered(task) || time.Now().Before(next) {
-		release()
+	transferred := false
+	defer func() {
+		if !transferred {
+			release()
+		}
+	}()
+	if !s.runningIndex.IsCurrent(id, entry) {
 		return
 	}
-	publish := publisher.QueryTaskForPublication(s.cluster)
+	if !s.registered(entry.task) {
+		s.runningIndex.Remove(id)
+		return
+	}
+	if s.isStopped() {
+		s.runningIndex.RequeueImmediate(entry)
+		return
+	}
+	publish := entry.publisher.QueryTaskForPublication(s.cluster)
 	if publish == nil {
-		defer release()
-		if !s.isStopped() {
-			s.finishCheck(task)
+		if s.isStopped() {
+			s.runningIndex.RequeueImmediate(entry)
+			return
 		}
+		s.finishCheck(entry)
 		return
 	}
 
 	// Transfer the lock with the result. Removal and replacement must drain
 	// publication and worker cleanup just as they drain an in-flight query.
-	if !s.startPublication(task, publish, release) {
-		release()
+	if s.startPublication(entry, publish, release) {
+		transferred = true
+		return
 	}
+	s.runningIndex.RequeueImmediate(entry)
 }
 
-func (s *globalTaskScheduler) finishCheck(task Task) {
+func (s *globalTaskScheduler) finishCheck(entry *runningEntry) {
+	task := entry.task
+	id := entry.id
 	state := task.GetTaskState()
 	switch state {
 	case taskcommon.None:
-		s.removeTask(task.GetTaskID())
+		s.removeTask(id)
 	case taskcommon.Init, taskcommon.Retry:
 		s.recordTaskFailure(task)
-		s.runningTasks.Remove(task.GetTaskID())
-		s.nextChecks.Remove(task.GetTaskID())
+		s.runningIndex.Remove(id)
 		s.pushPendingLocked(task, state, time.Time{}, true)
 	case taskcommon.Finished, taskcommon.Failed:
 		task.SetTaskTime(taskcommon.TimeEnd, time.Now())
 		task.DropTaskOnWorker(s.cluster)
-		s.removeTask(task.GetTaskID())
+		s.removeTask(id)
 	default:
-		s.metrics.updateState(task.GetTaskID(), state)
-		if s.queryPollInterval > 0 {
-			s.nextChecks.Insert(task.GetTaskID(), time.Now().Add(s.queryPollInterval))
-		}
+		s.metrics.updateState(id, state)
+		s.runningIndex.Reschedule(entry, time.Now(), s.queryPollInterval)
 	}
 }
 
@@ -980,14 +988,13 @@ func NewGlobalTaskScheduler(ctx context.Context, cluster session.Cluster) Global
 		mu:                lock.NewKeyLock[int64](),
 		pendingTasks:      NewPriorityQueuePolicy(),
 		tasks:             typeutil.NewConcurrentMap[int64, Task](),
-		runningTasks:      typeutil.NewConcurrentMap[int64, Task](),
+		runningIndex:      newRunningTaskIndex(),
 		localTasks:        typeutil.NewConcurrentMap[int64, Task](),
 		execPool:          execPool,
 		checkPool:         checkPool,
 		publishSlots:      make(chan struct{}, schedulerConcurrency),
 		cluster:           cluster,
 		backoffs:          typeutil.NewConcurrentMap[int64, *taskBackoff](),
-		nextChecks:        typeutil.NewConcurrentMap[int64, time.Time](),
 		queryPollInterval: taskQueryPollInterval,
 		localReady:        make(map[int64]localReadyEntry),
 		localScanInterval: localFallbackScanInterval,

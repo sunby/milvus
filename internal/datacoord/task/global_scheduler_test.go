@@ -62,10 +62,10 @@ func TestGlobalScheduler_Enqueue(t *testing.T) {
 	task.EXPECT().GetTaskType().Return(taskcommon.Compaction)
 	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
 	scheduler.Enqueue(task)
-	assert.Equal(t, 1, scheduler.(*globalTaskScheduler).runningTasks.Len())
+	assert.Equal(t, 1, scheduler.(*globalTaskScheduler).runningIndex.Len())
 	assert.Equal(t, 1, scheduler.GetPendingTaskCount(taskcommon.Compaction))
 	scheduler.Enqueue(task)
-	assert.Equal(t, 1, scheduler.(*globalTaskScheduler).runningTasks.Len())
+	assert.Equal(t, 1, scheduler.(*globalTaskScheduler).runningIndex.Len())
 }
 
 func TestGlobalScheduler_GetPendingTaskCountIsScopedByTaskType(t *testing.T) {
@@ -143,9 +143,9 @@ func TestGlobalScheduler_AbortAndRemoveTask(t *testing.T) {
 	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
 	task.EXPECT().DropTaskOnWorker(mock.Anything).Return()
 	scheduler.Enqueue(task)
-	assert.Equal(t, 1, scheduler.(*globalTaskScheduler).runningTasks.Len())
+	assert.Equal(t, 1, scheduler.(*globalTaskScheduler).runningIndex.Len())
 	scheduler.AbortAndRemoveTask(2)
-	assert.Equal(t, 0, scheduler.(*globalTaskScheduler).runningTasks.Len())
+	assert.Equal(t, 0, scheduler.(*globalTaskScheduler).runningIndex.Len())
 }
 
 func newFinalizeTestTask(t *testing.T, initial taskcommon.State) (*MockTask, *atomic.Int32) {
@@ -175,7 +175,7 @@ func TestGlobalScheduler_FinalizeRemovesOwnershipBeforeCleanup(t *testing.T) {
 			cleaned := false
 			scheduler.Finalize(1, func() {
 				assert.Nil(t, scheduler.pendingTasks.Get(1))
-				assert.False(t, scheduler.runningTasks.Contain(1))
+				assert.False(t, scheduler.runningIndex.Contain(1))
 				assert.False(t, scheduler.backoffs.Contain(1))
 				state.Store(int32(taskcommon.Failed))
 				cleaned = true
@@ -212,7 +212,7 @@ func TestGlobalScheduler_FinalizeWaitsForInFlightCreate(t *testing.T) {
 		close(finalizeStarted)
 		scheduler.Finalize(1, func() {
 			assert.Equal(t, taskcommon.InProgress, task.GetTaskState())
-			assert.False(t, scheduler.runningTasks.Contain(1))
+			assert.False(t, scheduler.runningIndex.Contain(1))
 			state.Store(int32(taskcommon.Failed))
 		})
 		close(finalizeDone)
@@ -227,7 +227,7 @@ func TestGlobalScheduler_FinalizeWaitsForInFlightCreate(t *testing.T) {
 	<-scheduleDone
 	<-finalizeDone
 	assert.Equal(t, taskcommon.Failed, task.GetTaskState())
-	assert.Zero(t, scheduler.runningTasks.Len())
+	assert.Zero(t, scheduler.runningIndex.Len())
 }
 
 func TestGlobalScheduler_FinalizeStopsQueuedCreate(t *testing.T) {
@@ -254,7 +254,7 @@ func TestGlobalScheduler_FinalizeStopsQueuedCreate(t *testing.T) {
 	<-scheduleDone
 	task.AssertNotCalled(t, "CreateTaskOnWorker", mock.Anything, mock.Anything, mock.Anything)
 	assert.Zero(t, scheduler.pendingTasks.TaskCount())
-	assert.Zero(t, scheduler.runningTasks.Len())
+	assert.Zero(t, scheduler.runningIndex.Len())
 }
 
 func TestGlobalScheduler_FinalizeStopsQueuedQuery(t *testing.T) {
@@ -287,11 +287,11 @@ func TestGlobalScheduler_FinalizeStopsQueuedQuery(t *testing.T) {
 			task.AssertNotCalled(t, "DropTaskOnWorker", mock.Anything)
 			assert.Zero(t, scheduler.pendingTasks.TaskCount())
 			if replace {
-				current, ok := scheduler.runningTasks.Get(1)
+				current, ok := scheduler.runningIndex.Get(1)
 				require.True(t, ok)
 				assert.Same(t, replacement, current.(*scheduledTask).Task)
 			} else {
-				assert.Zero(t, scheduler.runningTasks.Len())
+				assert.Zero(t, scheduler.runningIndex.Len())
 			}
 		})
 	}
@@ -333,7 +333,7 @@ func TestGlobalScheduler_FinalizeStopsNoSlotRequeue(t *testing.T) {
 	<-scheduleDone
 	<-finalizeDone
 	assert.Nil(t, scheduler.pendingTasks.Get(1))
-	assert.Zero(t, scheduler.runningTasks.Len())
+	assert.Zero(t, scheduler.runningIndex.Len())
 }
 
 func TestGlobalScheduler_FinalizeStopsDelayedRequeue(t *testing.T) {
@@ -368,7 +368,7 @@ func TestGlobalScheduler_FinalizeStopsDelayedRequeue(t *testing.T) {
 	<-scheduleDone
 	assert.Nil(t, scheduler.pendingTasks.Get(1))
 	assert.Same(t, secondTask, scheduler.pendingTasks.Get(2).(*scheduledTask).Task)
-	assert.Zero(t, scheduler.runningTasks.Len())
+	assert.Zero(t, scheduler.runningIndex.Len())
 }
 
 func TestGlobalScheduler_FinalizeStopsSlotCalculationAfterPop(t *testing.T) {
@@ -415,7 +415,7 @@ func TestGlobalScheduler_FinalizeStopsSlotCalculationAfterPop(t *testing.T) {
 	<-scheduleDone
 	assert.Zero(t, slotCalculations.Load())
 	assert.Zero(t, scheduler.pendingTasks.TaskCount())
-	assert.Zero(t, scheduler.runningTasks.Len())
+	assert.Zero(t, scheduler.runningIndex.Len())
 }
 
 func TestGlobalScheduler_pickNode(t *testing.T) {
@@ -594,7 +594,7 @@ func TestGlobalScheduler_TestSchedule(t *testing.T) {
 			s.mu.RLock(task.GetTaskID())
 			defer s.mu.RUnlock(task.GetTaskID())
 			return task.GetTaskState() == taskcommon.Retry &&
-				s.runningTasks.Len() == 0 && len(s.pendingTasks.TaskIDs()) == 1
+				s.runningIndex.Len() == 0 && len(s.pendingTasks.TaskIDs()) == 1
 		}, 10*time.Second, 10*time.Millisecond)
 	})
 
@@ -631,7 +631,7 @@ func TestGlobalScheduler_TestSchedule(t *testing.T) {
 			s := scheduler.(*globalTaskScheduler)
 			s.mu.RLock(1)
 			defer s.mu.RUnlock(1)
-			return stateCounter.Load() >= 2 && s.runningTasks.Len() == 0
+			return stateCounter.Load() >= 2 && s.runningIndex.Len() == 0
 		}, 10*time.Second, 10*time.Millisecond)
 	})
 
@@ -703,7 +703,7 @@ func TestGlobalScheduler_TestSchedule(t *testing.T) {
 			s.mu.RLock(task.GetTaskID())
 			defer s.mu.RUnlock(task.GetTaskID())
 			return task.GetTaskState() == taskcommon.Finished &&
-				s.runningTasks.Len() == 0 && len(s.pendingTasks.TaskIDs()) == 0
+				s.runningIndex.Len() == 0 && len(s.pendingTasks.TaskIDs()) == 0
 		}, 10*time.Second, 10*time.Millisecond)
 	})
 }
@@ -810,7 +810,7 @@ func TestGlobalScheduler_TerminalTaskClearsBackoff(t *testing.T) {
 	scheduler.schedule()
 	assert.Zero(t, scheduler.backoffs.Len())
 	assert.Zero(t, scheduler.tasks.Len())
-	assert.Zero(t, scheduler.runningTasks.Len())
+	assert.Zero(t, scheduler.runningIndex.Len())
 	assert.Zero(t, scheduler.pendingTasks.TaskCount())
 }
 
@@ -849,7 +849,7 @@ func TestGlobalScheduler_ExportUsesAvailableSlots(t *testing.T) {
 	assert.EqualValues(t, 1, assigned)
 	assert.EqualValues(t, 1, slots[1].AvailableSlots)
 	assert.Zero(t, scheduler.pendingTasks.TaskCount())
-	assert.Equal(t, 1, scheduler.runningTasks.Len())
+	assert.Equal(t, 1, scheduler.runningIndex.Len())
 }
 
 // Capacity exhaustion must stop dispatch, while explicit removal works without slots.
@@ -1007,7 +1007,7 @@ func TestGlobalScheduler_StateChangesBeforeDispatchAndAfterQuery(t *testing.T) {
 			}
 			assert.Zero(t, scheduler.tasks.Len())
 			assert.Zero(t, scheduler.pendingTasks.TaskCount())
-			assert.Zero(t, scheduler.runningTasks.Len())
+			assert.Zero(t, scheduler.runningIndex.Len())
 		})
 	}
 }
@@ -1192,7 +1192,7 @@ func TestGlobalScheduler_scheduleBackoffDoesNotStopRound(t *testing.T) {
 	scheduler.schedule()
 
 	assert.True(t, dispatched.Load(), "a healthy task behind the backoff tasks must be dispatched")
-	assert.True(t, scheduler.runningTasks.Contain(inBackoff+1))
+	assert.True(t, scheduler.runningIndex.Contain(inBackoff+1))
 	// Every task in backoff is back in the queue: none lost, none duplicated.
 	assert.Equal(t, inBackoff, scheduler.GetPendingTaskCount(taskcommon.Index))
 	assert.Len(t, scheduler.pendingTasks.TaskIDs(), inBackoff)
@@ -1244,8 +1244,8 @@ func TestGlobalScheduler_scheduleBoundPrice(t *testing.T) {
 	assert.True(t, inexactDispatched.Load(), "an inexact price is an upper bound, and must not block placement")
 	assert.True(t, exactDispatched.Load(), "the task behind it must not be stalled")
 	assert.Empty(t, scheduler.pendingTasks.TaskIDs())
-	assert.True(t, scheduler.runningTasks.Contain(1))
-	assert.True(t, scheduler.runningTasks.Contain(2))
+	assert.True(t, scheduler.runningIndex.Contain(1))
+	assert.True(t, scheduler.runningIndex.Contain(2))
 }
 
 // TestGlobalScheduler_scheduleRetiresTaskThatNeverPrices guards the reason the
@@ -1289,7 +1289,7 @@ func TestGlobalScheduler_scheduleRetiresTaskThatNeverPrices(t *testing.T) {
 	scheduler.schedule()
 
 	assert.Empty(t, scheduler.pendingTasks.TaskIDs(), "a task that can never price itself must not be re-queued forever")
-	assert.False(t, scheduler.runningTasks.Contain(1), "a terminal task must not enter runningTasks")
+	assert.False(t, scheduler.runningIndex.Contain(1), "a terminal task must not enter runningTasks")
 }
 
 // Exercise the dispatch loop with both compatibility slots and CPU exhausted.
@@ -1326,7 +1326,7 @@ func TestGlobalScheduler_schedulePricedTasksUntilMemoryIsFull(t *testing.T) {
 		scheduler.Enqueue(task)
 	}
 	scheduler.schedule()
-	assert.Equal(t, 4, scheduler.runningTasks.Len())
+	assert.Equal(t, 4, scheduler.runningIndex.Len())
 	assert.Equal(t, []int64{5}, scheduler.pendingTasks.TaskIDs())
 }
 
@@ -1385,7 +1385,7 @@ func TestGlobalScheduler_CoordinatorCompletionWithoutWorkers(t *testing.T) {
 	scheduler.schedule()
 	scheduler.localWG.Wait()
 	assert.Empty(t, scheduler.pendingTasks.TaskIDs())
-	assert.False(t, scheduler.runningTasks.Contain(1))
+	assert.False(t, scheduler.runningIndex.Contain(1))
 	assert.False(t, scheduler.localTasks.Contain(1))
 	assert.Equal(t, 2, attempts)
 	local.AssertNotCalled(t, "GetTaskResource")
@@ -1411,7 +1411,7 @@ func TestGlobalScheduler_LocalReclassificationDoesNotBackoff(t *testing.T) {
 	require.Equal(t, []int64{1}, scheduler.pendingTasks.TaskIDs())
 	require.False(t, scheduler.taskInBackoff(local), "needing a worker after reclassification is not a failure")
 	scheduler.schedule()
-	assert.True(t, scheduler.runningTasks.Contain(1))
+	assert.True(t, scheduler.runningIndex.Contain(1))
 	assert.Empty(t, scheduler.pendingTasks.TaskIDs())
 }
 
@@ -1538,7 +1538,7 @@ func TestGlobalScheduler_CheckPollInterval(t *testing.T) {
 	// First check runs immediately, then subsequent checks within the poll interval are skipped.
 	scheduler.check()
 	assert.Equal(t, int32(1), queries.Load())
-	assert.True(t, scheduler.nextChecks.Contain(1))
+	assert.True(t, scheduler.runningIndex.HasCooldown(1))
 
 	scheduler.check()
 	assert.Equal(t, int32(1), queries.Load(), "in-progress task must not be re-queried before queryPollInterval")
@@ -1551,24 +1551,24 @@ func TestGlobalScheduler_CheckPollInterval(t *testing.T) {
 
 	// Transitioning to Retry clears the check throttle so a re-dispatched attempt is checked immediately.
 	state.Store(int32(taskcommon.Retry))
-	scheduler.nextChecks.Insert(1, time.Now().Add(-time.Millisecond))
+	scheduler.runningIndex.MarkDueNow(1)
 	scheduler.check()
 	assert.Equal(t, int32(3), queries.Load())
-	assert.False(t, scheduler.nextChecks.Contain(1))
-	assert.Zero(t, scheduler.runningTasks.Len())
+	assert.False(t, scheduler.runningIndex.HasCooldown(1))
+	assert.Zero(t, scheduler.runningIndex.Len())
 
-	// Removing or completing a task clears its nextChecks entry.
+	// Removing or completing a task clears its cooldown entry.
 	scheduler.RemoveTask(1)
 	state.Store(int32(taskcommon.InProgress))
 	scheduler.Enqueue(task)
 	scheduler.check()
 	assert.Equal(t, int32(4), queries.Load())
-	assert.True(t, scheduler.nextChecks.Contain(1))
+	assert.True(t, scheduler.runningIndex.HasCooldown(1))
 	state.Store(int32(taskcommon.Finished))
-	scheduler.nextChecks.Insert(1, time.Now().Add(-time.Millisecond))
+	scheduler.runningIndex.MarkDueNow(1)
 	scheduler.check()
 	assert.Equal(t, int32(5), queries.Load())
-	assert.False(t, scheduler.nextChecks.Contain(1))
+	assert.False(t, scheduler.runningIndex.HasCooldown(1))
 	assert.Zero(t, scheduler.tasks.Len())
 }
 
@@ -1661,7 +1661,7 @@ func TestGlobalScheduler_BlockedPublication(t *testing.T) {
 			if second != nil {
 				require.Zero(t, second.queries)
 			}
-			require.True(t, s.nextChecks.Contain(3))
+			require.True(t, s.runningIndex.HasCooldown(3))
 			require.Len(t, s.publishSlots, 1)
 			first.AssertNotCalled(t, "DropTaskOnWorker", mock.Anything)
 
@@ -1673,7 +1673,7 @@ func TestGlobalScheduler_BlockedPublication(t *testing.T) {
 				s.RemoveTask(3)
 				checkPublicationRound(t, s.check)
 				require.Equal(t, 1, second.queries)
-				require.True(t, s.nextChecks.Contain(2))
+				require.True(t, s.runningIndex.HasCooldown(2))
 			}
 		})
 	}
@@ -1684,7 +1684,6 @@ func TestGlobalScheduler_PublicationFairness(t *testing.T) {
 	defer s.Stop()
 	s.publishSlots = make(chan struct{}, 1)
 	s.queryPollInterval = 0 // even a failed publication is due again next round
-	var snapshot []Task
 	var builds []*publicationTestTask
 	for id := int64(1); id <= 4; id++ {
 		p := newPublicationTestTask(t, id)
@@ -1700,12 +1699,10 @@ func TestGlobalScheduler_PublicationFairness(t *testing.T) {
 			p.publish = nil
 			p.state = taskcommon.None
 		}
-		registered, _ := s.runningTasks.Get(id)
-		snapshot = append(snapshot, registered)
 		builds = append(builds, p)
 	}
 	for _, build := range builds {
-		// Hold the sole slot until the scheduler has chosen its resume point.
+		// Hold the sole slot until the scheduler has checked this round.
 		func() {
 			blocked, release := context.WithCancel(t.Context())
 			defer release()
@@ -1715,13 +1712,13 @@ func TestGlobalScheduler_PublicationFairness(t *testing.T) {
 					publish()
 				}
 			}
-			checkPublicationRound(t, func() { s.checkTasks(snapshot) })
+			checkPublicationRound(t, s.check)
 		}()
 		s.publishWG.Wait()
 		require.Equal(t, 1, build.queries)
 	}
-	require.True(t, s.runningTasks.Contain(1))
-	require.True(t, s.runningTasks.Contain(2))
+	require.True(t, s.runningIndex.Contain(1))
+	require.True(t, s.runningIndex.Contain(2))
 	require.False(t, s.tasks.Contain(3))
 	require.False(t, s.tasks.Contain(4))
 }
@@ -1741,7 +1738,7 @@ func TestGlobalScheduler_PublicationLifecycle(t *testing.T) {
 				close(finished) // failed publication leaves the task running
 			}
 			s.Enqueue(p)
-			old, _ := s.runningTasks.Get(1)
+			oldEntry, _ := s.runningIndex.getEntry(1)
 			checkPublicationRound(t, s.check)
 			awaitSchedulerSignal(t, entered)
 			if s.mu.TryLock(1) {
@@ -1780,17 +1777,19 @@ func TestGlobalScheduler_PublicationLifecycle(t *testing.T) {
 			s.publishWG.Wait()
 			require.Empty(t, s.publishSlots)
 			if action == "stop" {
-				require.True(t, s.runningTasks.Contain(1))
-				require.True(t, s.nextChecks.Contain(1))
+				require.True(t, s.runningIndex.Contain(1))
+				require.True(t, s.runningIndex.HasCooldown(1))
 				return
 			}
-			require.False(t, s.nextChecks.Contain(1))
+			require.False(t, s.runningIndex.HasCooldown(1))
 			// The same object under a fresh registration cannot authorize an
 			// earlier snapshot, even after the old publisher has released its lock.
 			s.Enqueue(p)
-			s.checkTasks([]Task{old})
+			s.publishSlots <- struct{}{}
+			s.checkPublishingEntry(oldEntry)
+			require.Empty(t, s.publishSlots)
 			require.Equal(t, 1, p.queries)
-			require.True(t, s.runningTasks.Contain(1))
+			require.True(t, s.runningIndex.Contain(1))
 		})
 	}
 }
