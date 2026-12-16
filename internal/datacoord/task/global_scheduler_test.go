@@ -159,6 +159,7 @@ func newFinalizeTestTask(t *testing.T, initial taskcommon.State) (*MockTask, *at
 	})
 	task.EXPECT().GetTaskType().Return(taskcommon.Import)
 	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	task.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 	task.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 1, Memory: 1}).Maybe()
 	return task, state
 }
@@ -560,6 +561,7 @@ func TestGlobalScheduler_TestSchedule(t *testing.T) {
 		task.EXPECT().GetTaskID().Return(1).Maybe()
 		task.EXPECT().GetTaskType().Return(taskcommon.Compaction).Maybe()
 		task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+		task.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 		task.EXPECT().GetTaskSlot().Return(1).Maybe()
 		task.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 1, Memory: 1}).Maybe()
 		return task
@@ -645,6 +647,7 @@ func TestGlobalScheduler_TestSchedule(t *testing.T) {
 		task.EXPECT().GetTaskID().Return(1).Maybe()
 		task.EXPECT().GetTaskType().Return(taskcommon.Compaction).Maybe()
 		task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+		task.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 		task.EXPECT().GetTaskState().Return(taskcommon.Init).Maybe()
 		task.EXPECT().GetTaskSlot().Return(int64(0)).Once()
 		task.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 1, Memory: 1}).Maybe()
@@ -763,6 +766,7 @@ func TestGlobalScheduler_FailedTaskBacksOffBeforeRedispatch(t *testing.T) {
 	task.EXPECT().GetTaskID().Return(1).Maybe()
 	task.EXPECT().GetTaskType().Return(taskcommon.Index).Maybe()
 	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	task.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 	task.EXPECT().GetTaskSlot().Return(1).Maybe()
 	task.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 1, Memory: 1}).Maybe()
 	// CreateTaskOnWorker never flips the state away from Init: every dispatch fails
@@ -814,6 +818,10 @@ type exportSchedulingTask struct{ Task }
 
 func (*exportSchedulingTask) GetTaskResource() taskcommon.Resource {
 	return taskcommon.Resource{CPU: 1, Memory: 1}
+}
+
+func (*exportSchedulingTask) GetTaskVersion() int64 {
+	return 0
 }
 
 type exportSchedulingCluster struct{ session.Cluster }
@@ -1028,6 +1036,7 @@ func TestGlobalScheduler_scheduleUnfitTask(t *testing.T) {
 			examined.Add(1)
 			return 1
 		}).Maybe()
+		task.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 		task.EXPECT().GetTaskResource().Return(req).Maybe()
 		task.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State {
 			if dispatched.Load() {
@@ -1156,6 +1165,7 @@ func TestGlobalScheduler_scheduleBackoffDoesNotStopRound(t *testing.T) {
 		task.EXPECT().GetTaskID().Return(int64(i)).Maybe()
 		task.EXPECT().GetTaskType().Return(taskcommon.Index).Maybe()
 		task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+		task.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 		task.EXPECT().GetTaskState().Return(taskcommon.Init).Maybe()
 		scheduler.Enqueue(task)
 		scheduler.backoffs.Insert(int64(i), &taskBackoff{failures: 7, notBefore: time.Now().Add(time.Minute)})
@@ -1167,6 +1177,7 @@ func TestGlobalScheduler_scheduleBackoffDoesNotStopRound(t *testing.T) {
 	healthy.EXPECT().GetTaskID().Return(int64(inBackoff + 1)).Maybe()
 	healthy.EXPECT().GetTaskType().Return(taskcommon.Index).Maybe()
 	healthy.EXPECT().GetTaskSlot().Return(1).Maybe()
+	healthy.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 	healthy.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
 	healthy.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State {
 		if dispatched.Load() {
@@ -1200,6 +1211,7 @@ func TestGlobalScheduler_scheduleBoundPrice(t *testing.T) {
 		task.EXPECT().GetTaskID().Return(taskID).Maybe()
 		task.EXPECT().GetTaskType().Return(taskcommon.Index).Maybe()
 		task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+		task.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 		task.EXPECT().GetTaskSlot().Return(1).Maybe()
 		task.EXPECT().GetTaskResource().Return(res).Maybe()
 		task.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State {
@@ -1253,6 +1265,7 @@ func TestGlobalScheduler_scheduleRetiresTaskThatNeverPrices(t *testing.T) {
 	task.EXPECT().GetTaskID().Return(int64(1)).Maybe()
 	task.EXPECT().GetTaskType().Return(taskcommon.Index).Maybe()
 	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	task.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 	task.EXPECT().GetTaskSlot().Return(1).Maybe()
 	// The inputs are gone, so the family answers the floor and never resolves.
 	task.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 1, Memory: 64 << 20}).Maybe()
@@ -1296,6 +1309,7 @@ func TestGlobalScheduler_schedulePricedTasksUntilMemoryIsFull(t *testing.T) {
 		task.EXPECT().GetTaskID().Return(id).Maybe()
 		task.EXPECT().GetTaskType().Return(taskcommon.Compaction).Maybe()
 		task.EXPECT().GetTaskSlot().Return(int64(128)).Once()
+		task.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 		task.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 8, Memory: pickGiB}).Once()
 		task.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State {
 			if dispatched.Load() {
@@ -1344,6 +1358,7 @@ func newCoordinatorTestTask(t *testing.T, id int64, complete func(context.Contex
 	base.EXPECT().GetTaskType().Return(taskcommon.Index).Maybe()
 	base.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State { return taskcommon.State(state.Load()) }).Maybe()
 	base.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	base.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 	return &coordinatorTestTask{MockTask: base, state: &state, complete: func(ctx context.Context) { complete(ctx, &state) }}
 }
 
@@ -1443,6 +1458,7 @@ func TestGlobalScheduler_LocalCompletionDoesNotBlockScheduling(t *testing.T) {
 		return taskcommon.Init
 	}).Maybe()
 	follower.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	follower.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 	follower.EXPECT().CreateTaskOnWorker(int64(1), cluster, resource).Run(func(int64, session.Cluster, taskcommon.Resource) { dispatched.Store(true) }).Once()
 	scheduler.Enqueue(follower)
 	scheduler.schedule()
@@ -1508,6 +1524,7 @@ func TestGlobalScheduler_CheckPollInterval(t *testing.T) {
 	task.EXPECT().GetTaskID().Return(int64(1)).Maybe()
 	task.EXPECT().GetTaskType().Return(taskcommon.SnapshotExportCopy).Maybe()
 	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	task.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 	task.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State {
 		return taskcommon.State(state.Load())
 	}).Maybe()
@@ -1578,6 +1595,7 @@ func newPublicationTestTask(t *testing.T, id int64) *publicationTestTask {
 	p.EXPECT().GetTaskType().Return(taskcommon.Index)
 	p.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State { return p.state })
 	p.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
+	p.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 	return p
 }
 
