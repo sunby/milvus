@@ -18,20 +18,26 @@ package compaction
 
 import (
 	"context"
+	"errors"
+	"math"
+	"strconv"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -220,4 +226,231 @@ func TestCompactionTriggerSkipsAutoCompactionDisabledBeforeIndexFilter(t *testin
 	// or call handler.GetCollection twice. Now it checks auto compaction first and returns cleanly with 1 call.
 	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 	assert.Equal(t, 1, getCollCalls)
+}
+
+type dynamicFullInspector struct {
+	recordingInspector
+	fullFn func() bool
+}
+
+func (d *dynamicFullInspector) isFull() bool {
+	if d.fullFn != nil {
+		return d.fullFn()
+	}
+	return false
+}
+
+func TestCompactionTriggerFallbackCursorPreservedOnEarlyInterrupt(t *testing.T) {
+	pt := paramtable.Get()
+	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "false")
+	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "60")
+	defer func() {
+		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
+		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
+		pt.Reset(pt.DataCoordCfg.SegmentMaxSize.Key)
+	}()
+
+	store := metacache.NewMetaStore(nil)
+	segs := meta.NewSegmentsInfo(store)
+	mt := &meta.Meta{MetaStore: store, Segments: segs}
+	for collID := int64(1); collID <= 4; collID++ {
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			Schema: &schemapb.CollectionSchema{Name: "coll"},
+		})
+	}
+
+	var visited []int64
+	handler := newFuncHandler(t, func(_ context.Context, collID UniqueID) (*meta.CollectionInfo, error) {
+		visited = append(visited, collID)
+		return mt.GetCollection(collID), nil
+	})
+	_, alloc := newIncrementingRootCoordAllocator(t)
+
+	// Allow processing 2 collections, then report inspectorFull() == true on the 3rd.
+	fullChecks := 0
+	insp := &dynamicFullInspector{
+		fullFn: func() bool {
+			fullChecks++
+			// Check 1 is top-level inspectorFull(); checks 2 & 3 allow coll 1 & 2; check 4 stops before coll 3.
+			return fullChecks >= 4
+		},
+	}
+
+	tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+	tr.fallbackMinBatch = 4
+
+	// Trigger a config refresh sweep while fullFallback.enabled=false.
+	pt.Save(pt.DataCoordCfg.SegmentMaxSize.Key, "2048")
+	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+	assert.Equal(t, []int64{1, 2}, visited, "first tick should stop cleanly after 2 collections")
+	assert.True(t, tr.configRefreshPending, "configRefreshPending must remain true until full sweep completes")
+	assert.Equal(t, 2, tr.fallbackCursor, "fallbackCursor must only advance past processed collections")
+
+	// Next tick with inspector available must resume at coll 3 & 4 and then clear configRefreshPending.
+	insp.fullFn = func() bool { return false }
+	visited = nil
+	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+	assert.Equal(t, []int64{3, 4}, visited, "second tick must resume unprocessed fallback collections without skipping")
+	assert.False(t, tr.configRefreshPending, "configRefreshPending must clear once sweep finishes")
+	assert.Equal(t, 0, tr.fallbackCursor)
+
+	// Second early-interrupt scenario: context cancellation mid-batch must preserve fallbackCursor,
+	// keep configRefreshPending=true, and restore remaining dirty collections.
+	ctxVisited := make([]int64, 0, 4)
+	var trCtx *compactionTrigger
+	ctxHandler := newFuncHandler(t, func(_ context.Context, collID UniqueID) (*meta.CollectionInfo, error) {
+		ctxVisited = append(ctxVisited, collID)
+		if len(ctxVisited) == 2 {
+			// Cancel trigger lifecycle context mid-tick after processing 2 collections.
+			trCtx.cancel()
+		}
+		return mt.GetCollection(collID), nil
+	})
+	trCtx = NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, ctxHandler, index.NewTestVersionManager())
+	trCtx.fallbackMinBatch = 4
+	trCtx.MarkCollectionDirty(4) // processed first (dirty prioritized)
+	pt.Save(pt.DataCoordCfg.SegmentMaxSize.Key, "4096")
+
+	err := trCtx.handleSignal(NewCompactionSignal())
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Len(t, ctxVisited, 2)
+	assert.True(t, trCtx.configRefreshPending, "configRefreshPending must remain true when canceled mid-sweep")
+	assert.Equal(t, 1, trCtx.fallbackCursor, "fallbackCursor must commit only the contiguous prefix processed before cancel")
+}
+
+func TestCompactionTriggerRestoresDirtyOnTransientErrors(t *testing.T) {
+	pt := paramtable.Get()
+	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "false")
+	defer func() {
+		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
+	}()
+
+	t.Run("transient getCollection failure restores dirty collection while ErrCollectionNotFound does not", func(t *testing.T) {
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		store.PutCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Name: "c1"}})
+		store.PutCollection(&meta.CollectionInfo{ID: 2, Schema: &schemapb.CollectionSchema{Name: "c2"}})
+
+		failTransient := true
+		handler := newFuncHandler(t, func(_ context.Context, collID UniqueID) (*meta.CollectionInfo, error) {
+			if collID == 1 && failTransient {
+				return nil, errors.New("temporary RPC timeout")
+			}
+			if collID == 2 {
+				return nil, merr.WrapErrCollectionNotFound(2)
+			}
+			return mt.GetCollection(collID), nil
+		})
+		_, alloc := newIncrementingRootCoordAllocator(t)
+		tr := NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, handler, index.NewTestVersionManager())
+		tr.MarkCollectionDirty(1)
+		tr.MarkCollectionDirty(2)
+
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		tr.dirtyMu.Lock()
+		_, has1 := tr.dirtyColls[1]
+		_, has2 := tr.dirtyColls[2]
+		tr.dirtyMu.Unlock()
+		assert.True(t, has1, "dirty collection must be restored on transient getCollection error")
+		assert.False(t, has2, "dropped collection (ErrCollectionNotFound) must not be re-dirtied forever")
+	})
+
+	t.Run("non-context planAndEnqueueGroup error restores remaining dirty collections", func(t *testing.T) {
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		schema := &schemapb.CollectionSchema{Name: "c1"}
+		store.PutCollection(&meta.CollectionInfo{ID: 1, Schema: schema})
+		// Add enough small flushed sorted segments to force a mix compaction plan and hit AllocID.
+		for segID := int64(1); segID <= 12; segID++ {
+			segs.SetSegment(segID, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            segID,
+				CollectionID:  1,
+				PartitionID:   10,
+				InsertChannel: "ch-1",
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     100,
+				MaxRowNum:     100000,
+				Binlogs: []*datapb.FieldBinlog{
+					{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+				},
+			}))
+		}
+
+		handler := newFuncHandler(t, func(_ context.Context, collID UniqueID) (*meta.CollectionInfo, error) {
+			return mt.GetCollection(collID), nil
+		})
+		failAlloc := allocator.NewMockAllocator(t)
+		failAlloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), errors.New("id allocator unavailable")).Once()
+
+		tr := NewCompactionTrigger(mt, nil, &recordingInspector{}, failAlloc, handler, index.NewTestVersionManager())
+		tr.MarkCollectionDirty(1)
+
+		err := tr.handleSignal(NewCompactionSignal())
+		require.Error(t, err)
+		tr.dirtyMu.Lock()
+		_, has1 := tr.dirtyColls[1]
+		tr.dirtyMu.Unlock()
+		assert.True(t, has1, "dirty collection must be restored when planAndEnqueueGroup returns non-context error")
+	})
+}
+
+func TestCompactionTriggerFallbackIntervalMaxInt64NoOverflow(t *testing.T) {
+	pt := paramtable.Get()
+	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "true")
+	defer func() {
+		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
+	}()
+
+	store := metacache.NewMetaStore(nil)
+	segs := meta.NewSegmentsInfo(store)
+	mt := &meta.Meta{MetaStore: store, Segments: segs}
+	for collID := int64(1); collID <= 5; collID++ {
+		store.PutCollection(&meta.CollectionInfo{ID: collID, Schema: &schemapb.CollectionSchema{Name: "c"}})
+	}
+	_, alloc := newIncrementingRootCoordAllocator(t)
+
+	// Case 1: max positive time.Duration in seconds (~292 years), where old
+	// (fallbackInterval + tickInterval - 1) / tickInterval overflowed int64 and divided by zero.
+	maxDurSeconds := math.MaxInt64 / int64(1e9)
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, strconv.FormatInt(maxDurSeconds, 10))
+	tr := NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, nil, index.NewTestVersionManager())
+	tr.fallbackMinBatch = 1
+	require.NotPanics(t, func() {
+		batch, start, end, legacy := tr.peekFallbackBatch()
+		assert.False(t, legacy)
+		assert.Equal(t, 0, start)
+		assert.Equal(t, 1, end)
+		assert.Equal(t, []UniqueID{1}, batch)
+	})
+
+	// Case 2: raw math.MaxInt64 seconds (wraps inside GetAsDuration) must also never panic.
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, strconv.FormatInt(math.MaxInt64, 10))
+	tr2 := NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, nil, index.NewTestVersionManager())
+	tr2.fallbackMinBatch = 1
+	require.NotPanics(t, func() {
+		batch, start, end, legacy := tr2.peekFallbackBatch()
+		assert.False(t, legacy)
+		assert.Equal(t, 0, start)
+		assert.GreaterOrEqual(t, end, 1)
+		assert.LessOrEqual(t, end, 5)
+		assert.Equal(t, end-start, len(batch))
+	})
 }

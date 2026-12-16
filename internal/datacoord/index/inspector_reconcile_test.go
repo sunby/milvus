@@ -50,6 +50,10 @@ func TestGetIndexReconcileInterval(t *testing.T) {
 	// Non-positive value falls back to legacy TaskCheckInterval * 10.
 	pt.Save(pt.DataCoordCfg.IndexReconcileInterval.Key, "0")
 	assert.Equal(t, 100*time.Second, getIndexReconcileInterval())
+
+	// Even if both IndexReconcileInterval and TaskCheckInterval are <= 0, never return <= 0 (would panic ticker.Reset).
+	pt.Save(pt.DataCoordCfg.TaskCheckInterval.Key, "0")
+	assert.Equal(t, defaultIndexReconcileFallbackInterval, getIndexReconcileInterval())
 }
 
 func TestIndexInspectorGetUnIndexTaskSegmentsRespectsContext(t *testing.T) {

@@ -121,9 +121,9 @@ func (m *IndexMeta) isSegmentIndexed(segmentID int64, targetIndexIDs []UniqueID)
 		} else {
 			locks := m.getSegmentIndexMapLocks()
 			locks.RLock(segmentID)
+			defer locks.RUnlock(segmentID)
 			records.tasks, _ = m.SegmentIndexes.Get(segmentID)
 			records.segment, _ = m.summarySource.GetSegment(segmentID)
-			locks.RUnlock(segmentID)
 		}
 	}
 	if !records.hasAnyRecord() {

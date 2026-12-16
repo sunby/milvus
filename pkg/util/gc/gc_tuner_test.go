@@ -191,3 +191,119 @@ func TestRuntimeMetricsReflectGOGCAndGOMEMLIMITWithoutChangingGOMAXPROCS(t *test
 	assert.Equal(t, targetLimit, samples[1].Value.Uint64())
 	assert.Equal(t, origProcs, runtime.GOMAXPROCS(0), "gc_tuner must never modify GOMAXPROCS")
 }
+
+func TestEvaluateTuneStepCrossRoleAndStrictLimit(t *testing.T) {
+	const (
+		minGC uint32 = 20
+		maxGC uint32 = 200
+		miB   uint64 = 1 << 20
+	)
+	threshold144 := uint64(144 * giB) // 160 GiB container * 90%
+
+	t.Run("pure Go MixCoord 160GiB container RSS 101.6GiB retains relaxed GOGC=92 and dynamic Go limit", func(t *testing.T) {
+		rss := uint64(1016) * giB / 10         // 101.6 GiB
+		goFootprint := uint64(936) * giB / 10  // 93.6 GiB -> nonGo = 8 GiB
+		heapuse := uint64(90 * giB)
+
+		appliedLimit := int64(threshold144)
+		setCalls := 0
+		setter := func(v int64) int64 {
+			prev := appliedLimit
+			if v >= 0 {
+				setCalls++
+				appliedLimit = v
+			}
+			return prev
+		}
+
+		step := evaluateTuneStep(heapuse, goFootprint, rss, threshold144, minGC, maxGC, math.MaxInt64, appliedLimit, true, setter)
+		assert.True(t, step.memoryLimitUpdated)
+		assert.Equal(t, 1, setCalls)
+		assert.Equal(t, uint64(8*giB), step.nonGo)
+		assert.Equal(t, int64(136*giB), step.effectiveGoLimit)
+		assert.Equal(t, int64(136*giB), appliedLimit)
+		assert.Equal(t, threshold144, step.effectiveThreshold)
+		assert.True(t, step.relaxedGOGC)
+		assert.Equal(t, uint32(92), step.newGoGC)
+
+		// Small nonGo jitter within 64 MiB hysteresis must NOT trigger redundant SetMemoryLimit calls.
+		stepJitter := evaluateTuneStep(heapuse, goFootprint-16*miB, rss, threshold144, minGC, maxGC, math.MaxInt64, appliedLimit, true, setter)
+		assert.False(t, stepJitter.memoryLimitUpdated)
+		assert.Equal(t, 1, setCalls)
+		assert.Equal(t, uint32(92), stepJitter.newGoGC)
+	})
+
+	t.Run("C++ heavy QueryNode 160GiB container C++ 55GiB Go 60GiB tightens GOMEMLIMIT and disables relaxed GOGC", func(t *testing.T) {
+		cppMem := uint64(55 * giB)
+		goFootprint := uint64(60 * giB)
+		heapuse := uint64(55 * giB)
+		totaluse := cppMem + goFootprint // 115 GiB
+
+		appliedLimit := int64(threshold144)
+		setter := func(v int64) int64 {
+			prev := appliedLimit
+			if v >= 0 {
+				appliedLimit = v
+			}
+			return prev
+		}
+
+		step := evaluateTuneStep(heapuse, goFootprint, totaluse, threshold144, minGC, maxGC, math.MaxInt64, appliedLimit, true, setter)
+		assert.True(t, step.memoryLimitUpdated)
+		assert.Equal(t, cppMem, step.nonGo)
+		// Go-only soft limit is tightened to 144 - 55 = 89 GiB so Go + C++ never breaches 144 GiB.
+		assert.Equal(t, int64(89*giB), step.effectiveGoLimit)
+		assert.Equal(t, int64(89*giB), appliedLimit)
+		assert.Equal(t, threshold144, step.effectiveThreshold)
+		// nonGo / threshold = 55 / 144 = 38.2% > 30%, so relaxed floorGoGC is disabled.
+		assert.False(t, step.relaxedGOGC)
+		// Conservative rawGoGC = floor((144 - 115) / 55 * 100) = 52.
+		assert.Equal(t, uint32(52), step.newGoGC)
+
+		// Extreme non-Go spike exceeding threshold clamps Go limit to safe positive floor (64 MiB) and minGC.
+		extremeStep := evaluateTuneStep(heapuse, goFootprint, uint64(210*giB), threshold144, minGC, maxGC, math.MaxInt64, appliedLimit, true, setter)
+		assert.True(t, extremeStep.memoryLimitUpdated)
+		assert.Equal(t, gcMinGoMemoryLimitBytes, extremeStep.effectiveGoLimit)
+		assert.False(t, extremeStep.relaxedGOGC)
+		assert.Equal(t, minGC, extremeStep.newGoGC)
+	})
+
+	t.Run("operator stricter GOMEMLIMIT 100GiB aligns effectiveThreshold and converges GOGC", func(t *testing.T) {
+		strictLimit := int64(100 * giB)
+		nonGo := uint64(4 * giB)
+		goFootprint := uint64(96 * giB)
+		heapuse := uint64(90 * giB)
+		totaluse := nonGo + goFootprint // 100 GiB
+
+		current := strictLimit
+		setCalls := 0
+		setter := func(v int64) int64 {
+			prev := current
+			if v >= 0 {
+				setCalls++
+				current = v
+			}
+			return prev
+		}
+
+		initialStrict, activeLimit, active := initMemoryLimit(threshold144, nonGo, setter)
+		require.True(t, active)
+		assert.Equal(t, strictLimit, initialStrict)
+		assert.Equal(t, strictLimit, activeLimit)
+		assert.Equal(t, 0, setCalls, "must never loosen operator-configured stricter GOMEMLIMIT")
+
+		step := evaluateTuneStep(heapuse, goFootprint, totaluse, threshold144, minGC, maxGC, initialStrict, activeLimit, true, setter)
+		assert.False(t, step.memoryLimitUpdated)
+		assert.Equal(t, 0, setCalls)
+		assert.Equal(t, strictLimit, step.effectiveGoLimit)
+		// effectiveThreshold = min(144 GiB, 4 GiB + 100 GiB) = 104 GiB (not unaligned 144 GiB).
+		assert.Equal(t, uint64(104*giB), step.effectiveThreshold)
+		// usageRatio = 100 / 104 = 96.15% -> tapers sharply down toward minGC=20 (~31), NOT ~93.
+		assert.Less(t, step.newGoGC, uint32(40))
+		assert.GreaterOrEqual(t, step.newGoGC, minGC)
+
+		// At or above effectiveThreshold (104 GiB), GOGC hits minGC.
+		atCap := evaluateTuneStep(heapuse, uint64(100*giB), uint64(104*giB), threshold144, minGC, maxGC, initialStrict, activeLimit, true, setter)
+		assert.Equal(t, minGC, atCap.newGoGC)
+	})
+}

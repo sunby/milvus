@@ -85,7 +85,7 @@ func (policy *SingleCompactionPolicy) Trigger(ctx context.Context) (map[Compacti
 			return nil, err
 		}
 		rawColl := policy.Meta.GetCollection(collID)
-		if rawColl == nil {
+		if rawColl == nil || !rawColl.IsCreated() {
 			continue
 		}
 		collection, err := policy.Meta.CollectionForPreparation(ctx, rawColl)

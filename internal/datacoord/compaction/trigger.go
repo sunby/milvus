@@ -18,6 +18,7 @@ package compaction
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -406,12 +407,24 @@ func isGlobalAutoSignal(signal *CompactionSignal) bool {
 		len(signal.segmentIDs) == 0
 }
 
-// nextFallbackBatch returns the next smooth cursor slice of quiescent collections.
-// Returns (nil, true) only when MetaStore has no registered collections (legacy unit tests
-// that insert segments directly into SegmentsInfo without registering collections).
-func (t *compactionTrigger) nextFallbackBatch() ([]UniqueID, bool) {
+type globalTickPlan struct {
+	targets          []UniqueID
+	dirtySet         map[UniqueID]struct{}
+	hasFallbackBatch bool
+	fallbackStart    int
+	fallbackEnd      int
+	legacyFullScan   bool
+}
+
+// peekFallbackBatch returns the next smooth cursor slice of quiescent collections
+// WITHOUT advancing fallbackCursor or clearing configRefreshPending. Callers must
+// invoke commitFallbackProgress after processing the returned collections so early
+// interruption (inspectorFull / cancellation / error) never skips unprocessed items.
+// Returns legacyFullScan=true only when MetaStore has no registered collections
+// (legacy unit tests that insert segments directly into SegmentsInfo).
+func (t *compactionTrigger) peekFallbackBatch() (batch []UniqueID, start int, end int, legacyFullScan bool) {
 	if t.meta == nil || t.meta.MetaStore == nil {
-		return nil, true
+		return nil, 0, 0, true
 	}
 	if t.fallbackCursor >= len(t.fallbackIDs) {
 		ids := t.meta.ListCollections()
@@ -419,20 +432,39 @@ func (t *compactionTrigger) nextFallbackBatch() ([]UniqueID, bool) {
 			t.fallbackIDs = nil
 			t.fallbackCursor = 0
 			t.configRefreshPending = false
-			return nil, true
+			return nil, 0, 0, true
 		}
 		slices.Sort(ids)
 		t.fallbackIDs = ids
 		t.fallbackCursor = 0
 	}
 
+	total := len(t.fallbackIDs)
 	tickInterval := Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second)
 	fallbackInterval := Params.DataCoordCfg.CompactionFullFallbackInterval.GetAsDuration(time.Second)
 	batches := 1
 	if tickInterval > 0 && fallbackInterval > tickInterval {
-		batches = int((fallbackInterval + tickInterval - 1) / tickInterval)
+		q := int64(fallbackInterval) / int64(tickInterval)
+		r := int64(fallbackInterval) % int64(tickInterval)
+		if r > 0 && q < math.MaxInt64 {
+			q++
+		}
+		if q >= int64(total) {
+			batches = total
+		} else {
+			batches = int(q)
+		}
 	}
-	batchSize := (len(t.fallbackIDs) + batches - 1) / batches
+	if batches < 1 {
+		batches = 1
+	} else if batches > total {
+		batches = total
+	}
+
+	batchSize := total / batches
+	if total%batches != 0 {
+		batchSize++
+	}
 	minBatch := t.fallbackMinBatch
 	if minBatch <= 0 {
 		minBatch = defaultCompactionFallbackMinBatch
@@ -440,21 +472,42 @@ func (t *compactionTrigger) nextFallbackBatch() ([]UniqueID, bool) {
 	if batchSize < minBatch {
 		batchSize = minBatch
 	}
+	if batchSize < 1 {
+		batchSize = 1
+	} else if batchSize > total {
+		batchSize = total
+	}
 
-	end := min(t.fallbackCursor+batchSize, len(t.fallbackIDs))
-	batch := t.fallbackIDs[t.fallbackCursor:end]
-	t.fallbackCursor = end
+	start = t.fallbackCursor
+	end = min(start+batchSize, total)
+	return t.fallbackIDs[start:end], start, end, false
+}
+
+// commitFallbackProgress advances fallbackCursor only through the contiguous
+// prefix of the peeked fallback batch that was actually processed, and clears
+// configRefreshPending only after the full sweep reaches the end of fallbackIDs.
+func (t *compactionTrigger) commitFallbackProgress(plan *globalTickPlan, processed map[UniqueID]struct{}) {
+	if plan == nil || !plan.hasFallbackBatch || len(t.fallbackIDs) == 0 {
+		return
+	}
+	newCursor := plan.fallbackStart
+	for newCursor < plan.fallbackEnd && newCursor < len(t.fallbackIDs) {
+		if _, ok := processed[t.fallbackIDs[newCursor]]; !ok {
+			break
+		}
+		newCursor++
+	}
+	t.fallbackCursor = newCursor
 	if t.fallbackCursor >= len(t.fallbackIDs) {
 		t.fallbackIDs = nil
 		t.fallbackCursor = 0
 		t.configRefreshPending = false
 	}
-	return batch, false
 }
 
-func (t *compactionTrigger) selectGlobalTargetCollections() ([]UniqueID, map[UniqueID]struct{}, bool) {
+func (t *compactionTrigger) selectGlobalTargetCollections() globalTickPlan {
 	if t.meta == nil || t.meta.MetaStore == nil {
-		return nil, nil, true
+		return globalTickPlan{legacyFullScan: true}
 	}
 
 	if t.checkConfigChanged() {
@@ -466,19 +519,25 @@ func (t *compactionTrigger) selectGlobalTargetCollections() ([]UniqueID, map[Uni
 	dirtySet := t.drainDirtyCollections()
 	ttlColls := t.snapshotTTLCollections()
 
-	var fallbackBatch []UniqueID
+	var (
+		fallbackBatch    []UniqueID
+		fallbackStart    int
+		fallbackEnd      int
+		hasFallbackBatch bool
+	)
 	fallbackEnabled := Params.DataCoordCfg.CompactionFullFallbackEnabled.GetAsBool()
 	if fallbackEnabled || t.configRefreshPending {
 		var legacyFullScan bool
-		fallbackBatch, legacyFullScan = t.nextFallbackBatch()
+		fallbackBatch, fallbackStart, fallbackEnd, legacyFullScan = t.peekFallbackBatch()
 		if legacyFullScan && len(dirtySet) == 0 && len(ttlColls) == 0 {
-			return nil, nil, true
+			return globalTickPlan{legacyFullScan: true}
 		}
+		hasFallbackBatch = !legacyFullScan && len(fallbackBatch) > 0
 	}
 
 	totalCap := len(dirtySet) + len(ttlColls) + len(fallbackBatch)
 	if totalCap == 0 {
-		return nil, nil, false
+		return globalTickPlan{}
 	}
 
 	seen := make(map[UniqueID]struct{}, totalCap)
@@ -500,7 +559,13 @@ func (t *compactionTrigger) selectGlobalTargetCollections() ([]UniqueID, map[Uni
 			targets = append(targets, collID)
 		}
 	}
-	return targets, dirtySet, false
+	return globalTickPlan{
+		targets:          targets,
+		dirtySet:         dirtySet,
+		hasFallbackBatch: hasFallbackBatch,
+		fallbackStart:    fallbackStart,
+		fallbackEnd:      fallbackEnd,
+	}
 }
 
 func (t *compactionTrigger) lifecycleCtx() context.Context {
@@ -804,11 +869,22 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 	}
 
 	if isGlobalAutoSignal(signal) {
-		targetColls, dirtySet, legacyFullScan := t.selectGlobalTargetCollections()
-		if !legacyFullScan {
+		plan := t.selectGlobalTargetCollections()
+		if !plan.legacyFullScan {
+			targetColls := plan.targets
+			dirtySet := plan.dirtySet
 			if len(targetColls) == 0 {
 				log.Debug(ctx, "no dirty, TTL, or fallback collections to inspect in global compaction tick")
 				return nil
+			}
+			var processed map[UniqueID]struct{}
+			if plan.hasFallbackBatch {
+				processed = make(map[UniqueID]struct{}, len(targetColls))
+			}
+			markProcessed := func(collID UniqueID) {
+				if processed != nil {
+					processed[collID] = struct{}{}
+				}
 			}
 			log.Debug(ctx, "handleSignal global incremental tick",
 				mlog.Int("targetCollections", len(targetColls)),
@@ -816,10 +892,12 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 			for idx, collID := range targetColls {
 				if err := ctx.Err(); err != nil {
 					t.restoreDirtyCollections(targetColls[idx:], dirtySet)
+					t.commitFallbackProgress(&plan, processed)
 					return finishOnCtxErr(err)
 				}
 				if inspectorFull() {
 					t.restoreDirtyCollections(targetColls[idx:], dirtySet)
+					t.commitFallbackProgress(&plan, processed)
 					return nil
 				}
 
@@ -827,43 +905,61 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 				if err != nil {
 					if ctx.Err() != nil {
 						t.restoreDirtyCollections(targetColls[idx:], dirtySet)
+						t.commitFallbackProgress(&plan, processed)
 						return finishOnCtxErr(ctx.Err())
 					}
+					if !errors.Is(err, merr.ErrCollectionNotFound) {
+						t.restoreDirtyCollections(targetColls[idx:idx+1], dirtySet)
+					}
 					log.Warn(ctx, "get collection info failed, skip handling compaction", mlog.FieldCollectionID(collID), mlog.Err(err))
+					markProcessed(collID)
 					continue
 				}
 				if !policy.IsCollectionAutoCompactionEnabled(coll) {
 					log.RatedInfo(ctx, rate.Limit(20), "collection auto compaction disabled", mlog.FieldCollectionID(collID))
+					markProcessed(collID)
 					continue
 				}
 
 				groups, err := t.getCandidatesForCollection(signal, collID)
 				if err != nil {
+					t.restoreDirtyCollections(targetColls[idx:idx+1], dirtySet)
 					log.Warn(ctx, "handle signal failed, get candidates return error", mlog.FieldCollectionID(collID), mlog.Err(err))
+					markProcessed(collID)
 					continue
 				}
 				for _, group := range groups {
 					if err := ctx.Err(); err != nil {
 						t.restoreDirtyCollections(targetColls[idx:], dirtySet)
+						t.commitFallbackProgress(&plan, processed)
 						return finishOnCtxErr(err)
 					}
 					if inspectorFull() {
 						t.restoreDirtyCollections(targetColls[idx:], dirtySet)
+						t.commitFallbackProgress(&plan, processed)
 						return nil
 					}
-					groupEnqueued, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull)
+					groupEnqueued, stoppedByFull, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull)
 					if groupEnqueued {
 						enqueued = true
 					}
 					if err != nil {
+						t.restoreDirtyCollections(targetColls[idx:], dirtySet)
+						t.commitFallbackProgress(&plan, processed)
 						if ctx.Err() != nil {
-							t.restoreDirtyCollections(targetColls[idx:], dirtySet)
 							return finishOnCtxErr(err)
 						}
 						return err
 					}
+					if stoppedByFull {
+						t.restoreDirtyCollections(targetColls[idx:], dirtySet)
+						t.commitFallbackProgress(&plan, processed)
+						return nil
+					}
 				}
+				markProcessed(collID)
 			}
+			t.commitFallbackProgress(&plan, processed)
 			return nil
 		}
 	}
@@ -915,7 +1011,7 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 			continue
 		}
 
-		groupEnqueued, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull)
+		groupEnqueued, stoppedByFull, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull)
 		if groupEnqueued {
 			enqueued = true
 		}
@@ -924,6 +1020,9 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 				return finishOnCtxErr(err)
 			}
 			return err
+		}
+		if stoppedByFull {
+			return nil
 		}
 	}
 	return nil
@@ -935,7 +1034,7 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 	coll *meta.CollectionInfo,
 	group meta.ChanPartSegments,
 	inspectorFull func() bool,
-) (bool, error) {
+) (bool, bool, error) {
 	log := mlog.WithLazy(
 		mlog.Int64("group.partitionID", group.PartitionID),
 		mlog.String("group.channel", group.ChannelName),
@@ -944,21 +1043,21 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 	if Params.DataCoordCfg.IndexBasedCompaction.GetAsBool() {
 		group.Segments = index.FilterInIndexedSegments(ctx, t.handler, t.indexMeta, signal.IsForce, group.Segments...)
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 	if len(group.Segments) == 0 {
 		log.Debug(ctx, "the number of candidate segments is 0, skip to generate compaction plan")
-		return false, nil
+		return false, false, nil
 	}
 
 	ct, err := getCompactTime(tsoutil.ComposeTSByTime(time.Now()), coll)
 	if err != nil {
 		log.Warn(ctx, "get compact time failed, skip to handle compaction", mlog.Err(err))
 		if signal.CollectionID != 0 {
-			return false, err
+			return false, false, err
 		}
-		return false, nil
+		return false, false, nil
 	}
 
 	expectedSize := policy.GetExpectedSegmentSize(t.indexMeta, coll.ID, coll.Schema)
@@ -967,10 +1066,10 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 	enqueued := false
 	for _, bucket := range plans {
 		if err := ctx.Err(); err != nil {
-			return enqueued, err
+			return enqueued, false, err
 		}
 		if inspectorFull() {
-			return enqueued, nil
+			return enqueued, true, nil
 		}
 		inputSegmentIDs := lo.Map(bucket.segments, func(s *meta.SegmentInfo, _ int) int64 { return s.GetID() })
 
@@ -981,10 +1080,10 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 		planID, preAllocatedSegmentIDs, err := allocCompactionPlanIDs(ctx, t.allocator, float64(totalSize), float64(expectedSize))
 		if err != nil {
 			log.Warn(ctx, "fail to allocate id", mlog.Err(err))
-			return enqueued, err
+			return enqueued, false, err
 		}
 		if err := ctx.Err(); err != nil {
-			return enqueued, err
+			return enqueued, false, err
 		}
 		start := time.Now()
 		pts, _ := tsoutil.ParseTS(ct.StartTime)
@@ -1013,7 +1112,7 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 				mlog.Int64s("inputSegments", inputSegmentIDs),
 				mlog.Err(err))
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return enqueued, ctxErr
+				return enqueued, false, ctxErr
 			}
 			continue
 		}
@@ -1025,7 +1124,7 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 			mlog.Int64("target size", task.GetMaxSize()),
 			mlog.Int64s("inputSegments", inputSegmentIDs))
 	}
-	return enqueued, nil
+	return enqueued, false, nil
 }
 
 // compactionBucket groups the segments selected for a single compaction

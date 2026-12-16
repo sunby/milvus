@@ -303,14 +303,19 @@ func (si *Inspector) forwardStatsBuildCh(ctx context.Context) {
 	}
 }
 
-const statsReconcileCollectionYieldBatch = 1024
+const (
+	statsReconcileCollectionYieldBatch    = 1024
+	defaultStatsReconcileFallbackInterval = 100 * time.Second
+)
 
 func getStatsReconcileInterval() time.Duration {
 	if interval := Params.DataCoordCfg.StatsReconcileInterval.GetAsDuration(time.Second); interval > 0 {
 		return interval
 	}
-	checkInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second)
-	return checkInterval * 10
+	if checkInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second); checkInterval > 0 {
+		return checkInterval * 10
+	}
+	return defaultStatsReconcileFallbackInterval
 }
 
 var statsSubJobs = []indexpb.StatsSubJob{indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_JsonKeyIndexJob}

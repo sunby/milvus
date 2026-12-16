@@ -223,3 +223,30 @@ func TestSegmentsInfoSecondaryIndexesConcurrentRace(t *testing.T) {
 	require.Empty(t, segs.GetL2SegmentCollectionIDs())
 	require.Empty(t, segs.GetLegacyStorageVersionCollectionIDs())
 }
+
+func TestSegmentsInfoSecondaryIndexNonV3StorageVersion(t *testing.T) {
+	store := metacache.NewMetaStore(nil)
+	segs := NewSegmentsInfo(store)
+
+	// StorageVersion > StorageV3 (e.g. StorageV3+1) must match != StorageV3 just like StorageVersionUpgradePolicy.
+	segs.SetSegment(1, NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1,
+		CollectionID:   10,
+		State:          commonpb.SegmentState_Flushed,
+		Level:          datapb.SegmentLevel_L1,
+		IsSorted:       true,
+		StorageVersion: storage.StorageV3 + 1,
+	}))
+	assert.Equal(t, []int64{10}, segs.GetLegacyStorageVersionCollectionIDs())
+
+	// Transition to exact StorageV3 removes it from the index.
+	segs.SetSegment(1, NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1,
+		CollectionID:   10,
+		State:          commonpb.SegmentState_Flushed,
+		Level:          datapb.SegmentLevel_L1,
+		IsSorted:       true,
+		StorageVersion: storage.StorageV3,
+	}))
+	assert.Empty(t, segs.GetLegacyStorageVersionCollectionIDs())
+}

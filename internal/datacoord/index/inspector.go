@@ -222,16 +222,19 @@ func (i *IndexInspector) forwardBuildIndexCh(ctx context.Context) {
 }
 
 const (
-	indexReconcileSegmentYieldBatch    = 4096
-	indexReconcileCollectionYieldBatch = 1024
+	indexReconcileSegmentYieldBatch       = 4096
+	indexReconcileCollectionYieldBatch    = 1024
+	defaultIndexReconcileFallbackInterval = 100 * time.Second
 )
 
 func getIndexReconcileInterval() time.Duration {
 	if interval := Params.DataCoordCfg.IndexReconcileInterval.GetAsDuration(time.Second); interval > 0 {
 		return interval
 	}
-	checkInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second)
-	return checkInterval * 10
+	if checkInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second); checkInterval > 0 {
+		return checkInterval * 10
+	}
+	return defaultIndexReconcileFallbackInterval
 }
 
 // getUnIndexTaskSegments returns the IDs of the segments that can build index
