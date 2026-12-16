@@ -34,13 +34,28 @@ var (
 	f    *finalizer
 	once sync.Once
 
-	defaultGOGC     int
-	previousGOGC    uint32
-	minGOGC         uint32
-	maxGOGC         uint32
-	memoryThreshold uint64
+	defaultGOGC       int
+	previousGOGC      uint32
+	minGOGC           uint32
+	maxGOGC           uint32
+	memoryThreshold   uint64
+	memoryLimitBytes  int64
+	memoryLimitActive bool
 
 	action func(uint32)
+)
+
+const (
+	// Relaxed GOGC tuning thresholds when Go's native GOMEMLIMIT is active as
+	// the OOM safety net:
+	// - usageRatio <= 0.65: floor at 100 (allow rawGoGC up to maxGOGC)
+	// - usageRatio in (0.65, 0.80]: smoothly taper floor from 100 down to 80
+	// - usageRatio in (0.80, 1.00): smoothly taper floor from 80 down to minGOGC
+	// - usageRatio >= 1.00: clamp to minGOGC
+	gcRelaxedHighFloorRatio = 0.65
+	gcRelaxedLowFloorRatio  = 0.80
+	gcRelaxedHighFloor      = 100.0
+	gcRelaxedLowFloor       = 80.0
 )
 
 type finalizer struct {
@@ -57,27 +72,97 @@ func finalizerHandler(f *finalizerRef) {
 	runtime.SetFinalizer(f, finalizerHandler)
 }
 
+func clampGOGC(val, minVal, maxVal uint32) uint32 {
+	if maxVal < minVal {
+		return minVal
+	}
+	if val < minVal {
+		return minVal
+	}
+	if val > maxVal {
+		return maxVal
+	}
+	return val
+}
+
+// computeTargetGOGC calculates the next GOGC percent from heap usage, total
+// process/container memory usage, and the configured memory threshold.
+// When memLimitActive is true (Go's native GOMEMLIMIT is set to threshold),
+// GOGC stays relaxed in [80, 100] (or higher when utilization is low) across
+// safe memory watermarks and tapers smoothly toward minGC as totaluse
+// approaches threshold, avoiding unnecessary frequent GC cycles on large live heaps.
+func computeTargetGOGC(heapuse, totaluse, threshold uint64, minGC, maxGC uint32, memLimitActive bool) uint32 {
+	if threshold == 0 {
+		return clampGOGC(uint32(defaultGOGC), minGC, maxGC)
+	}
+	if totaluse >= threshold {
+		return minGC
+	}
+	if heapuse == 0 {
+		return clampGOGC(maxGC, minGC, maxGC)
+	}
+
+	headroom := threshold - totaluse
+	rawGoGC := math.Floor(float64(headroom) / float64(heapuse) * 100.0)
+	if !memLimitActive {
+		if rawGoGC < 0 {
+			return minGC
+		}
+		if rawGoGC > float64(maxGC) {
+			return clampGOGC(maxGC, minGC, maxGC)
+		}
+		return clampGOGC(uint32(rawGoGC), minGC, maxGC)
+	}
+
+	usageRatio := float64(totaluse) / float64(threshold)
+	var floorGoGC float64
+	switch {
+	case usageRatio <= gcRelaxedHighFloorRatio:
+		floorGoGC = gcRelaxedHighFloor
+	case usageRatio <= gcRelaxedLowFloorRatio:
+		t := (usageRatio - gcRelaxedHighFloorRatio) / (gcRelaxedLowFloorRatio - gcRelaxedHighFloorRatio)
+		floorGoGC = gcRelaxedHighFloor - t*(gcRelaxedHighFloor-gcRelaxedLowFloor)
+	default:
+		t := (usageRatio - gcRelaxedLowFloorRatio) / (1.0 - gcRelaxedLowFloorRatio)
+		minFloor := float64(minGC)
+		if minFloor > gcRelaxedLowFloor {
+			minFloor = gcRelaxedLowFloor
+		}
+		floorGoGC = gcRelaxedLowFloor - t*(gcRelaxedLowFloor-minFloor)
+	}
+
+	target := math.Floor(math.Max(rawGoGC, floorGoGC))
+	if target < 0 {
+		return minGC
+	}
+	if target > float64(maxGC) {
+		return clampGOGC(maxGC, minGC, maxGC)
+	}
+	return clampGOGC(uint32(target), minGC, maxGC)
+}
+
+func applyMemoryLimit(threshold uint64, setMemoryLimit func(int64) int64) (int64, bool) {
+	if setMemoryLimit == nil || threshold == 0 || threshold > math.MaxInt64 {
+		return math.MaxInt64, false
+	}
+	target := int64(threshold)
+	current := setMemoryLimit(-1)
+	if current > 0 && current < target {
+		// Preserve an explicitly stricter operator-configured GOMEMLIMIT.
+		return current, true
+	}
+	setMemoryLimit(target)
+	return target, true
+}
+
 func optimizeGOGC() {
 	var m runtime.MemStats
 	// This will trigger a STW so be careful
 	runtime.ReadMemStats(&m)
 
 	heapuse := m.HeapInuse
-
 	totaluse := hardware.GetUsedMemoryCount()
-
-	var newGoGC uint32
-	if totaluse > memoryThreshold {
-		newGoGC = minGOGC
-	} else {
-		heapTarget := memoryThreshold - (totaluse - heapuse)
-		newGoGC = uint32(math.Floor(float64(heapTarget-heapuse) / float64(heapuse) * 100))
-		if newGoGC < minGOGC {
-			newGoGC = minGOGC
-		} else if newGoGC > maxGOGC {
-			newGoGC = maxGOGC
-		}
-	}
+	newGoGC := computeTargetGOGC(heapuse, totaluse, memoryThreshold, minGOGC, maxGOGC, memoryLimitActive)
 
 	action(newGoGC)
 
@@ -86,6 +171,9 @@ func optimizeGOGC() {
 		mlog.Debug(context.TODO(), "GC Tune done", mlog.Uint32("previous GOGC", previousGOGC),
 			mlog.Uint64("heapuse ", logutil.ToMB(heapuse)),
 			mlog.Uint64("total memory", logutil.ToMB(totaluse)),
+			mlog.Uint64("memoryThreshold", logutil.ToMB(memoryThreshold)),
+			mlog.Int64("memoryLimit", memoryLimitBytes),
+			mlog.Bool("memoryLimitActive", memoryLimitActive),
 			mlog.Uint64("next GC", logutil.ToMB(m.NextGC)),
 			mlog.Uint32("new GOGC", newGoGC),
 			mlog.Duration("gc-pause", time.Duration(m.PauseNs[(m.NumGC+255)%256])),
@@ -95,6 +183,9 @@ func optimizeGOGC() {
 		mlog.Warn(context.TODO(), "GC Tune done, and the gc is slow", mlog.Uint32("previous GOGC", previousGOGC),
 			mlog.Uint64("heapuse ", logutil.ToMB(heapuse)),
 			mlog.Uint64("total memory", logutil.ToMB(totaluse)),
+			mlog.Uint64("memoryThreshold", logutil.ToMB(memoryThreshold)),
+			mlog.Int64("memoryLimit", memoryLimitBytes),
+			mlog.Bool("memoryLimitActive", memoryLimitActive),
 			mlog.Uint64("next GC", logutil.ToMB(m.NextGC)),
 			mlog.Uint32("new GOGC", newGoGC),
 			mlog.Duration("gc-pause", time.Duration(m.PauseNs[(m.NumGC+255)%256])),
@@ -105,6 +196,10 @@ func optimizeGOGC() {
 }
 
 func NewTuner(targetPercent float64, minimumGOGCConfig uint32, maximumGOGCConfig uint32, fn func(uint322 uint32)) *finalizer {
+	return NewTunerWithMemoryLimit(targetPercent, minimumGOGCConfig, maximumGOGCConfig, fn, nil)
+}
+
+func NewTunerWithMemoryLimit(targetPercent float64, minimumGOGCConfig uint32, maximumGOGCConfig uint32, fn func(uint32), setMemoryLimit func(int64) int64) *finalizer {
 	once.Do(func() {
 		// initiate GOGC parameter
 		if envGOGC := os.Getenv("GOGC"); envGOGC != "" {
@@ -123,17 +218,25 @@ func NewTuner(targetPercent float64, minimumGOGCConfig uint32, maximumGOGCConfig
 		previousGOGC = uint32(defaultGOGC)
 
 		totalMemory := hardware.GetMemoryCount()
-		if totalMemory == 0 {
-			mlog.Warn(context.TODO(), "Failed to get memory count, disable gc auto tune", mlog.Int("Initial GoGC", defaultGOGC))
+		if totalMemory == 0 || targetPercent <= 0 || targetPercent > 1.0 || math.IsNaN(targetPercent) || math.IsInf(targetPercent, 0) {
+			mlog.Warn(context.TODO(), "Failed to get valid memory count or targetPercent, disable gc auto tune",
+				mlog.Int("Initial GoGC", defaultGOGC),
+				mlog.Uint64("totalMemory", totalMemory),
+				mlog.Float64("targetPercent", targetPercent))
 			// noop
 			action = func(uint32) {}
+			memoryLimitBytes = math.MaxInt64
+			memoryLimitActive = false
 			return
 		}
 		memoryThreshold = uint64(float64(totalMemory) * targetPercent)
+		memoryLimitBytes, memoryLimitActive = applyMemoryLimit(memoryThreshold, setMemoryLimit)
 		mlog.Info(context.TODO(), "GC Helper initialized.", mlog.Uint32("Initial GoGC", previousGOGC),
 			mlog.Uint32("minimumGOGC", minGOGC),
 			mlog.Uint32("maximumGOGC", maxGOGC),
-			mlog.Uint64("memoryThreshold", memoryThreshold))
+			mlog.Uint64("memoryThreshold", memoryThreshold),
+			mlog.Int64("memoryLimit", memoryLimitBytes),
+			mlog.Bool("memoryLimitActive", memoryLimitActive))
 		f := &finalizer{}
 
 		f.ref = &finalizerRef{parent: f}
