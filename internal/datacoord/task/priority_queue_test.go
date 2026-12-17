@@ -215,3 +215,23 @@ func TestFIFOQueue_TaskIDs(t *testing.T) {
 	assert.Equal(t, int64(1), taskIDs[0])
 	assert.Equal(t, int64(2), taskIDs[1])
 }
+
+func TestPriorityQueueMixedOrder(t *testing.T) {
+	q := NewPriorityQueuePolicy()
+	for _, id := range []int64{7, 3, 1, 6, 4, 5, 2} {
+		task := newBuild(id)
+		if id%2 == 0 {
+			task.kind = "other"
+		}
+		q.Push(task)
+	}
+	q.Remove(5)
+	q.Remove(4)
+	assert.EqualValues(t, 1, q.Pop().GetTaskID())
+	assert.EqualValues(t, 2, q.PopNonIndex().GetTaskID())
+	assert.EqualValues(t, 6, q.PopNonIndex().GetTaskID())
+	assert.Nil(t, q.PopNonIndex())
+	assert.EqualValues(t, 3, q.Pop().GetTaskID())
+	assert.EqualValues(t, 7, q.Pop().GetTaskID())
+	assert.Nil(t, q.Pop())
+}

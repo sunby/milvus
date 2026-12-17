@@ -28,6 +28,9 @@ type PriorityQueue interface {
 	Push(task Task)
 	// Pop get the task next ready to run.
 	Pop() Task
+	PopNonIndex() Task
+	Counts() (total, indexes int)
+	IndexCandidates() []int64
 	Get(taskID int64) Task
 	Remove(taskID int64)
 	TaskCount() int
@@ -43,14 +46,16 @@ type PriorityQueue interface {
 
 var _ PriorityQueue = &priorityQueuePolicy{}
 
-// priorityQueuePolicy implements a priority queue that sorts tasks by taskID (smaller taskID has higher priority).
+// Merge the heads by task ID normally. When index dispatch is capped,
+// the other heap remains accessible regardless of the index backlog.
 // Heap indices and per-type counts are maintained under lock (a strict leaf lock;
 // callers of TaskCountBy and RangeFrom must not acquire external locks or invoke RPC callbacks).
 type priorityQueuePolicy struct {
-	lock         sync.RWMutex
-	tasks        map[int64]Task
-	countsByType map[taskcommon.Type]int
-	heap         *taskHeap
+	lock           sync.RWMutex
+	tasks          map[int64]Task
+	countsByType   map[taskcommon.Type]int
+	indexes, other taskHeap
+	indexCursor    int
 }
 
 type pqItem struct {
@@ -93,15 +98,11 @@ func (h *taskHeap) Pop() any {
 
 // NewPriorityQueuePolicy creates a new priority queue policy.
 func NewPriorityQueuePolicy() *priorityQueuePolicy {
-	h := &taskHeap{
-		index: make(map[int64]int),
-	}
-	heap.Init(h)
 	return &priorityQueuePolicy{
 		tasks:        make(map[int64]Task),
 		countsByType: make(map[taskcommon.Type]int),
-		heap:         h,
-		lock:         sync.RWMutex{},
+		indexes:      taskHeap{index: make(map[int64]int)},
+		other:        taskHeap{index: make(map[int64]int)},
 	}
 }
 
@@ -123,7 +124,11 @@ func (pqp *priorityQueuePolicy) Push(task Task) {
 	if _, exists := pqp.tasks[taskID]; !exists {
 		pqp.tasks[taskID] = task
 		pqp.countsByType[taskType]++
-		heap.Push(pqp.heap, pqItem{
+		h := &pqp.other
+		if taskType == taskcommon.Index {
+			h = &pqp.indexes
+		}
+		heap.Push(h, pqItem{
 			id:       taskID,
 			taskType: taskType,
 			task:     task,
@@ -132,13 +137,25 @@ func (pqp *priorityQueuePolicy) Push(task Task) {
 }
 
 func (pqp *priorityQueuePolicy) Pop() Task {
+	return pqp.pop(false)
+}
+
+func (pqp *priorityQueuePolicy) PopNonIndex() Task {
+	return pqp.pop(true)
+}
+
+func (pqp *priorityQueuePolicy) pop(nonIndexOnly bool) Task {
 	pqp.lock.Lock()
-	if pqp.heap.Len() == 0 {
+	h := &pqp.other
+	if !nonIndexOnly && pqp.indexes.Len() > 0 && (h.Len() == 0 || pqp.indexes.items[0].id < h.items[0].id) {
+		h = &pqp.indexes
+	}
+	if h.Len() == 0 {
 		pqp.lock.Unlock()
 		return nil
 	}
 
-	item := heap.Pop(pqp.heap).(pqItem)
+	item := heap.Pop(h).(pqItem)
 	delete(pqp.tasks, item.id)
 	pqp.decrementTypeCount(item.taskType)
 	pqp.lock.Unlock()
@@ -186,7 +203,7 @@ func (pqp *priorityQueuePolicy) RangeFrom(cursor int, budget int, fn func(Task) 
 	pqp.lock.RLock()
 	defer pqp.lock.RUnlock()
 
-	n := len(pqp.heap.items)
+	n := len(pqp.tasks)
 	if n == 0 || budget <= 0 {
 		return 0
 	}
@@ -198,7 +215,13 @@ func (pqp *priorityQueuePolicy) RangeFrom(cursor int, budget int, fn func(Task) 
 		end = n
 	}
 	for i := cursor; i < end; i++ {
-		if !fn(pqp.heap.items[i].task) {
+		var task Task
+		if i < pqp.indexes.Len() {
+			task = pqp.indexes.items[i].task
+		} else {
+			task = pqp.other.items[i-pqp.indexes.Len()].task
+		}
+		if !fn(task) {
 			if i+1 >= n {
 				return 0
 			}
@@ -215,24 +238,54 @@ func (pqp *priorityQueuePolicy) TaskIDs() []int64 {
 	pqp.lock.RLock()
 	defer pqp.lock.RUnlock()
 
-	taskIDs := make([]int64, 0, len(pqp.heap.items))
-	for _, item := range pqp.heap.items {
-		taskIDs = append(taskIDs, item.id)
+	taskIDs := make([]int64, 0, len(pqp.tasks))
+	for _, h := range []*taskHeap{&pqp.indexes, &pqp.other} {
+		for _, item := range h.items {
+			taskIDs = append(taskIDs, item.id)
+		}
 	}
 	return taskIDs
+}
+
+func (pqp *priorityQueuePolicy) Counts() (total, indexes int) {
+	pqp.lock.RLock()
+	defer pqp.lock.RUnlock()
+	return len(pqp.tasks), pqp.indexes.Len()
+}
+
+// IndexCandidates rotates through a bounded window for coordinator-only
+// completions without copying or repricing the entire capped backlog.
+func (pqp *priorityQueuePolicy) IndexCandidates() []int64 {
+	pqp.lock.Lock()
+	defer pqp.lock.Unlock()
+	const batchSize = 128
+	if pqp.indexCursor >= pqp.indexes.Len() {
+		pqp.indexCursor = 0
+	}
+	start := pqp.indexCursor
+	pqp.indexCursor = min(start+batchSize, pqp.indexes.Len())
+	ids := make([]int64, 0, pqp.indexCursor-start)
+	for _, item := range pqp.indexes.items[start:pqp.indexCursor] {
+		ids = append(ids, item.id)
+	}
+	return ids
 }
 
 func (pqp *priorityQueuePolicy) Remove(taskID int64) {
 	pqp.lock.Lock()
 	defer pqp.lock.Unlock()
 
-	idx, exists := pqp.heap.index[taskID]
+	h := &pqp.indexes
+	idx, exists := h.index[taskID]
 	if !exists {
-		return
+		h = &pqp.other
+		idx, exists = h.index[taskID]
+		if !exists {
+			return
+		}
 	}
 
-	item := pqp.heap.items[idx]
-	heap.Remove(pqp.heap, idx)
+	item := heap.Remove(h, idx).(pqItem)
 	delete(pqp.tasks, taskID)
 	pqp.decrementTypeCount(item.taskType)
 }
