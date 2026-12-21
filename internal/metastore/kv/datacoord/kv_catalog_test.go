@@ -43,12 +43,14 @@ import (
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
 	basekv "github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -2222,4 +2224,99 @@ func TestCatalog_ExportSnapshotTasks(t *testing.T) {
 	jobs, err := catalog.ListExportSnapshotJobs(ctx)
 	require.NoError(t, err)
 	require.Len(t, jobs, 1, "tasks are removed before their owning job")
+}
+
+func TestListSegments_V3StripsStatsFiles(t *testing.T) {
+	ctx := context.Background()
+	kv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(kv, "files", "")
+
+	legacy := &datapb.SegmentInfo{
+		ID: 1, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3, ManifestPath: "manifest",
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {
+				FieldID: 100, BuildID: 10, Version: 2, LogSize: 111, MemorySize: 222, CurrentScalarIndexVersion: 4,
+				Files: []string{"index.bin"},
+			},
+		},
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			101: {
+				FieldID: 101, BuildID: 20, Version: 3, LogSize: 333, MemorySize: 444, JsonKeyStatsDataFormat: 3,
+				Files: []string{"files/insert_log/2/1/1/_stats/json_stats.101/shredding_data/data.parquet"},
+			},
+		},
+	}
+
+	// Legacy V3 record persisted with Files: ListSegments drops Files and skips
+	// BuildTextLogPaths while keeping maps and scalar fields.
+	raw, err := proto.Marshal(legacy)
+	require.NoError(t, err)
+	require.NoError(t, kv.Save(ctx, buildSegmentPath(2, 1, 1), string(raw)))
+
+	loaded, err := catalog.ListSegments(ctx, 2)
+	require.NoError(t, err)
+	require.Len(t, loaded, 1)
+	require.Contains(t, loaded[0].GetTextStatsLogs(), int64(100))
+	assert.Empty(t, loaded[0].GetTextStatsLogs()[100].GetFiles())
+	assert.EqualValues(t, 10, loaded[0].GetTextStatsLogs()[100].GetBuildID())
+	assert.EqualValues(t, 2, loaded[0].GetTextStatsLogs()[100].GetVersion())
+	assert.EqualValues(t, 111, loaded[0].GetTextStatsLogs()[100].GetLogSize())
+	assert.EqualValues(t, 222, loaded[0].GetTextStatsLogs()[100].GetMemorySize())
+	assert.EqualValues(t, 4, loaded[0].GetTextStatsLogs()[100].GetCurrentScalarIndexVersion())
+
+	require.Contains(t, loaded[0].GetJsonKeyStats(), int64(101))
+	assert.Empty(t, loaded[0].GetJsonKeyStats()[101].GetFiles())
+	assert.EqualValues(t, 20, loaded[0].GetJsonKeyStats()[101].GetBuildID())
+	assert.EqualValues(t, 3, loaded[0].GetJsonKeyStats()[101].GetVersion())
+	assert.EqualValues(t, 333, loaded[0].GetJsonKeyStats()[101].GetLogSize())
+	assert.EqualValues(t, 444, loaded[0].GetJsonKeyStats()[101].GetMemorySize())
+	assert.EqualValues(t, 3, loaded[0].GetJsonKeyStats()[101].GetJsonKeyStatsDataFormat())
+
+	// AlterSegments strips Files for V3 without mutating the caller's input.
+	require.NoError(t, catalog.AlterSegments(ctx, []*datapb.SegmentInfo{legacy}))
+	stored, err := kv.Load(ctx, buildSegmentPath(2, 1, 1))
+	require.NoError(t, err)
+	record := &datapb.SegmentInfo{}
+	require.NoError(t, proto.Unmarshal([]byte(stored), record))
+	assert.Empty(t, record.GetTextStatsLogs()[100].GetFiles())
+	assert.EqualValues(t, 10, record.GetTextStatsLogs()[100].GetBuildID())
+	assert.Empty(t, record.GetJsonKeyStats()[101].GetFiles())
+	assert.EqualValues(t, 20, record.GetJsonKeyStats()[101].GetBuildID())
+	assert.Equal(t, []string{"index.bin"}, legacy.GetTextStatsLogs()[100].GetFiles(), "AlterSegments must not mutate caller segment")
+	assert.Equal(t, []string{"files/insert_log/2/1/1/_stats/json_stats.101/shredding_data/data.parquet"}, legacy.GetJsonKeyStats()[101].GetFiles(), "AlterSegments must not mutate caller segment")
+
+	// Path/version mismatches (non-V3 with ManifestPath, or StorageV3 with empty
+	// ManifestPath) are not manifest-owned for stats GC and must preserve Files.
+	for _, tc := range []struct {
+		name           string
+		id             int64
+		storageVersion int64
+		manifestPath   string
+	}{
+		{name: "v2_with_manifest_path", id: 2, storageVersion: storage.StorageV2, manifestPath: "manifest"},
+		{name: "v3_without_manifest_path", id: 3, storageVersion: storage.StorageV3, manifestPath: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mismatchKV := newCatalogCompactionTargetMemoryKV()
+			mismatchCatalog := NewCatalog(mismatchKV, "files", "")
+			textPrefix := metautil.BuildTextIndexPrefix("files", 10, 2, 2, 1, tc.id, 100)
+			seg := &datapb.SegmentInfo{
+				ID: tc.id, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+				StorageVersion: tc.storageVersion, ManifestPath: tc.manifestPath,
+				TextStatsLogs: map[int64]*datapb.TextIndexStats{
+					100: {FieldID: 100, BuildID: 10, Version: 2, Files: []string{textPrefix + "/index.bin"}},
+				},
+				JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+					101: {FieldID: 101, Files: []string{"files/json_stats/3/10/2/2/1/1/101/shredding_data/data.parquet"}},
+				},
+			}
+			require.NoError(t, mismatchCatalog.AlterSegments(ctx, []*datapb.SegmentInfo{seg}))
+			loadedMismatch, err := mismatchCatalog.ListSegments(ctx, 2)
+			require.NoError(t, err)
+			require.Len(t, loadedMismatch, 1)
+			assert.Equal(t, []string{textPrefix + "/index.bin"}, loadedMismatch[0].GetTextStatsLogs()[100].GetFiles())
+			assert.Equal(t, []string{"shredding_data/data.parquet"}, loadedMismatch[0].GetJsonKeyStats()[101].GetFiles())
+		})
+	}
 }

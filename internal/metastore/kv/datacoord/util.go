@@ -117,6 +117,28 @@ func isV3Segment(segment *datapb.SegmentInfo) bool {
 	return segment.GetManifestPath() != ""
 }
 
+// isV3ManifestSegment reports whether segment's stats files are owned by a V3
+// manifest and cleaned by V3 prefix GC (matching metacache and GC predicates).
+func isV3ManifestSegment(segment *datapb.SegmentInfo) bool {
+	return segment.GetStorageVersion() == storage.StorageV3 && segment.GetManifestPath() != ""
+}
+
+// clearV3StatsFiles drops unused file-path slices from V3 TextStatsLogs and
+// JsonKeyStats while keeping maps and scalar metadata intact for rolling
+// upgrades and rollbacks.
+func clearV3StatsFiles(segment *datapb.SegmentInfo) {
+	for _, stats := range segment.GetTextStatsLogs() {
+		if stats != nil {
+			stats.Files = nil
+		}
+	}
+	for _, stats := range segment.GetJsonKeyStats() {
+		if stats != nil {
+			stats.Files = nil
+		}
+	}
+}
+
 func buildSegmentAndBinlogsKvs(segment *datapb.SegmentInfo) (map[string]string, error) {
 	noBinlogsSegment, binlogs, deltalogs, statslogs, bm25logs := CloneSegmentWithExcludeBinlogs(segment)
 
@@ -244,8 +266,14 @@ func CloneSegmentWithExcludeBinlogs(segment *datapb.SegmentInfo) (*datapb.Segmen
 
 func marshalSegmentInfo(segment *datapb.SegmentInfo) (string, error) {
 	// Keep etcd metadata compact and format-stable. Runtime paths are rebuilt after loading.
-	metautil.ExtractTextLogFilenames(segment.GetTextStatsLogs())
-	metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
+	// Clearing stats file-path slices and skipping V2 stats path transforms requires both
+	// StorageV3 and a non-empty ManifestPath, matching metacache and GC ownership checks.
+	if isV3ManifestSegment(segment) {
+		clearV3StatsFiles(segment)
+	} else {
+		metautil.ExtractTextLogFilenames(segment.GetTextStatsLogs())
+		metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
+	}
 
 	segBytes, err := proto.Marshal(segment)
 	if err != nil {
