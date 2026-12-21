@@ -17,9 +17,12 @@
 package index
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -207,4 +210,93 @@ func TestHasLegacyRowDomainScalarIndex(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, int64(10), idxID)
 	assert.Equal(t, []string{"legacy_a", "legacy_b"}, keys)
+}
+
+func TestGetIndexedSegmentsConcurrentRetirementRace(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vec1", DataType: schemapb.DataType_FloatVector},
+		},
+	}
+
+	const (
+		collID  = int64(1)
+		idxID   = int64(10)
+		numSegs = 200
+	)
+
+	store := metacache.NewMetaStore(nil)
+	segIDs := make([]UniqueID, numSegs)
+	initialSegs := make([]*datapb.SegmentInfo, numSegs)
+	for i := 0; i < numSegs; i++ {
+		sid := int64(5000 + i)
+		segIDs[i] = sid
+		initialSegs[i] = &datapb.SegmentInfo{ID: sid, CollectionID: collID, State: commonpb.SegmentState_Flushed}
+	}
+	store.LoadSegments(initialSegs)
+
+	im := &IndexMeta{
+		Indexes: map[UniqueID]map[UniqueID]*model.Index{
+			collID: {
+				idxID: {CollectionID: collID, FieldID: 101, IndexID: idxID, IndexName: "vec1_idx"},
+			},
+		},
+		SegmentIndexes: typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
+		summarySource:  store,
+	}
+	im.SetCollectionSchemaGetter(func(UniqueID) *schemapb.CollectionSchema { return schema })
+
+	// Seed every segment with a finished resident task before monotonic retirement.
+	taskMaps := make([]*typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex], numSegs)
+	for i, sid := range segIDs {
+		tmap := typeutil.NewConcurrentMap[UniqueID, *model.SegmentIndex]()
+		tmap.Insert(idxID, &model.SegmentIndex{
+			SegmentID: sid, CollectionID: collID, IndexID: idxID, BuildID: int64(i + 1),
+			IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"k1"},
+		})
+		im.SegmentIndexes.Insert(sid, tmap)
+		taskMaps[i] = tmap
+	}
+
+	var missed atomic.Int64
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+
+	// Concurrent readers calling GetIndexedSegments continuously while the writer
+	// monotonically publishes summaries and retires tasks under the segment lock.
+	const readers = 4
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				got := im.GetIndexedSegments(collID, segIDs, []UniqueID{101})
+				if len(got) != numSegs {
+					missed.Add(1)
+				}
+			}
+		}()
+	}
+
+	locks := im.getSegmentIndexMapLocks()
+	for i, sid := range segIDs {
+		// Publish summary to summarySource BEFORE retiring task from SegmentIndexes under segment Lock.
+		locks.Lock(sid)
+		store.LoadSegments([]*datapb.SegmentInfo{
+			{
+				ID: sid, CollectionID: collID, State: commonpb.SegmentState_Flushed,
+				IndexSummaries: []*datapb.SegmentIndexSummary{
+					{IndexId: idxID, BuildId: int64(i + 1)},
+				},
+			},
+		})
+		taskMaps[i].Remove(idxID)
+		im.SegmentIndexes.Remove(sid)
+		locks.Unlock(sid)
+	}
+
+	stop.Store(true)
+	wg.Wait()
+	require.Zero(t, missed.Load(), "GetIndexedSegments must never observe false during concurrent summary retirement")
 }

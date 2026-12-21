@@ -52,7 +52,7 @@ func isIndexedLegacyStorageVersionSegment(seg *datapb.SegmentInfo) bool {
 		seg.GetState() == commonpb.SegmentState_Flushed &&
 		!seg.GetIsImporting() &&
 		seg.GetLevel() != datapb.SegmentLevel_L0 &&
-		seg.GetStorageVersion() < storage.StorageV3
+		seg.GetStorageVersion() != storage.StorageV3
 }
 
 // collectionSegIndex tracks a minority subset of segments grouped by collection ID.

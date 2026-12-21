@@ -132,7 +132,7 @@ func (policy *StorageVersionUpgradePolicy) Trigger(ctx context.Context) (map[Com
 				break
 			}
 			rawColl := policy.meta.GetCollection(collID)
-			if rawColl == nil {
+			if rawColl == nil || !rawColl.IsCreated() {
 				continue
 			}
 			collection, err := policy.meta.CollectionForPreparation(ctx, rawColl)

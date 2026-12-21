@@ -49,6 +49,10 @@ func TestGetStatsReconcileInterval(t *testing.T) {
 
 	pt.Save(pt.DataCoordCfg.StatsReconcileInterval.Key, "0")
 	assert.Equal(t, 100*time.Second, getStatsReconcileInterval())
+
+	// Even if both StatsReconcileInterval and TaskCheckInterval are <= 0, never return <= 0 (would panic ticker.Reset).
+	pt.Save(pt.DataCoordCfg.TaskCheckInterval.Key, "0")
+	assert.Equal(t, defaultStatsReconcileFallbackInterval, getStatsReconcileInterval())
 }
 
 func TestStatsInspectorSkipsCollectionsWithoutStatsFields(t *testing.T) {
