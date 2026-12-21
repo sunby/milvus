@@ -7233,6 +7233,7 @@ type dataCoordConfig struct {
 	IndexReconcileInterval     ParamItem `refreshable:"true"`
 	StatsReconcileInterval     ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
+	IndexTaskPendingLimit      ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
 	// Deprecated: JSON stats tasks are throttled by StatsTaskPendingLimit.
 	JSONStatsTriggerCount ParamItem `refreshable:"true"`
@@ -9515,6 +9516,15 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Export:       false,
 	}
 	p.SortCompactionTriggerCount.Init(base.mgr)
+
+	p.IndexTaskPendingLimit = ParamItem{
+		Key:          "dataCoord.indexTaskPendingLimit",
+		Version:      "3.1.0",
+		Doc:          "Pause new index builds at this many pending index tasks. Non-positive values disable the limit. Recovery and retries are never capped. Lowering the limit does not cancel existing tasks.",
+		DefaultValue: "4096",
+		Export:       true,
+	}
+	p.IndexTaskPendingLimit.Init(base.mgr)
 
 	p.StatsTaskPendingLimit = ParamItem{
 		Key:          "dataCoord.statsTaskPendingLimit",
