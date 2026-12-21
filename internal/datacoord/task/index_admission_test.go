@@ -565,3 +565,157 @@ func TestIndexAdmissionQueueTimeMetrics(t *testing.T) {
 	require.Contains(t, latest, `"taskType":"Compaction"`)
 	require.Contains(t, latest, `"slowTaskCount":2`)
 }
+
+type publishingAdmissionTask struct {
+	*admissionTask
+	publish func() func()
+}
+
+func (t *publishingAdmissionTask) QueryTaskForPublication(session.Cluster) func() {
+	t.queries++
+	if t.publish != nil {
+		return t.publish()
+	}
+	return nil
+}
+
+func TestIndexAdmissionRecoveredRetryTransientPublish(t *testing.T) {
+	s, limit := admissionScheduler(t)
+	s.queryPollInterval = 0
+	limit(1)
+
+	recovered := &publishingAdmissionTask{admissionTask: newBuild(1)}
+	recovered.state = taskcommon.Retry
+	waiting := newBuild(2)
+
+	var attempt atomic.Int32
+	recovered.publish = func() func() {
+		n := attempt.Add(1)
+		return func() {
+			if n <= 2 {
+				// Simulate a transient etcd error in SetJobInfo: a recovered
+				// Retry task transitions to in-memory InProgress to retry
+				// publication on the next poll without re-dispatching.
+				recovered.state = taskcommon.InProgress
+				return
+			}
+			recovered.state = taskcommon.Finished
+		}
+	}
+
+	s.Enqueue(recovered)
+	s.Enqueue(waiting)
+
+	// Poll 1: Retry -> InProgress must record the slot in indexSlots.
+	s.check()
+	s.publishWG.Wait()
+	require.Equal(t, taskcommon.InProgress, recovered.state)
+	require.True(t, s.indexSlots.blocked())
+	s.indexSlots.mu.Lock()
+	require.Len(t, s.indexSlots.active, 1)
+	_, tracked := s.indexSlots.active[recovered.id]
+	s.indexSlots.mu.Unlock()
+	require.True(t, tracked)
+	require.Equal(t, 1, s.GetPendingTaskCount(taskcommon.Index))
+
+	// With maxInProgressIndexTasks=1, the waiting build must not be dispatched.
+	s.schedule()
+	require.Zero(t, waiting.creates)
+	require.False(t, s.runningTasks.Contain(waiting.id))
+	require.Equal(t, 1, s.runningTasks.Len())
+
+	// Poll 2: another transient error keeps InProgress idempotently (no double count).
+	s.check()
+	s.publishWG.Wait()
+	s.indexSlots.mu.Lock()
+	require.Len(t, s.indexSlots.active, 1)
+	s.indexSlots.mu.Unlock()
+	s.schedule()
+	require.Zero(t, waiting.creates)
+
+	// Poll 3: publication succeeds -> Finished releases the slot and unblocks waiting build.
+	s.check()
+	s.publishWG.Wait()
+	require.Equal(t, 1, recovered.drops)
+	require.False(t, s.runningTasks.Contain(recovered.id))
+	require.False(t, s.tasks.Contain(recovered.id))
+	require.False(t, s.indexSlots.blocked())
+	s.indexSlots.mu.Lock()
+	require.Empty(t, s.indexSlots.active)
+	s.indexSlots.mu.Unlock()
+
+	s.schedule()
+	require.Equal(t, 1, waiting.creates)
+	require.True(t, s.runningTasks.Contain(waiting.id))
+	require.True(t, s.indexSlots.blocked())
+}
+
+func TestIndexAdmissionRecoveredRetryTransientPublishConcurrentRemove(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		remove    func(s *globalTaskScheduler, id int64)
+		wantDrops int
+	}{
+		{
+			name:      "RemoveTask",
+			remove:    func(s *globalTaskScheduler, id int64) { s.RemoveTask(id) },
+			wantDrops: 0,
+		},
+		{
+			name:      "AbortAndRemoveTask",
+			remove:    func(s *globalTaskScheduler, id int64) { s.AbortAndRemoveTask(id) },
+			wantDrops: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, limit := admissionScheduler(t)
+			s.queryPollInterval = 0
+			limit(1)
+
+			recovered := &publishingAdmissionTask{admissionTask: newBuild(1)}
+			recovered.state = taskcommon.Retry
+			waiting := newBuild(2)
+
+			started := make(chan struct{})
+			unblock := make(chan struct{})
+			recovered.publish = func() func() {
+				return func() {
+					close(started)
+					<-unblock
+					recovered.state = taskcommon.InProgress
+				}
+			}
+
+			s.Enqueue(recovered)
+			s.Enqueue(waiting)
+			s.check()
+			<-started
+
+			removed := make(chan struct{})
+			go func() {
+				defer close(removed)
+				tc.remove(s, recovered.id)
+			}()
+
+			// Let publish finish Retry -> InProgress + finishCheck while remover waits on s.mu.
+			time.Sleep(10 * time.Millisecond)
+			close(unblock)
+			s.publishWG.Wait()
+			<-removed
+
+			require.Equal(t, tc.wantDrops, recovered.drops)
+			require.False(t, s.tasks.Contain(recovered.id))
+			require.False(t, s.runningTasks.Contain(recovered.id))
+			require.False(t, s.indexSlots.blocked())
+			s.indexSlots.mu.Lock()
+			require.Empty(t, s.indexSlots.active)
+			s.indexSlots.mu.Unlock()
+
+			// Slot is cleanly freed so the waiting build can now be admitted.
+			s.schedule()
+			require.Equal(t, 1, waiting.creates)
+			require.True(t, s.runningTasks.Contain(waiting.id))
+			require.True(t, s.indexSlots.blocked())
+		})
+	}
+}

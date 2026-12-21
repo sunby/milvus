@@ -671,11 +671,12 @@ func (i *IndexInspector) isExternalCollection(collectionID int64) bool {
 // whole group and therefore keeps the binlog size. An unresolved collection
 // also keeps that previous conservative behavior.
 //
-// V3 segments do not persist their FieldBinlog arrays (the catalog skips the
-// per-FieldBinlog KVs, see isV3Segment), so the per-column attribution only
-// applies to segments flushed or refreshed during the current DataCoord
-// process lifetime; a segment recovered after a restart carries no binlogs and
-// keeps the whole-segment size until it is rewritten.
+// V3 segments clear in-memory FieldBinlog arrays after normalization and do not
+// persist per-FieldBinlog KVs (see isV3Segment), so per-column attribution
+// falls back to persisted Stats.LoadResource.ColumnGroups (via
+// meta.HasColumnGroups and meta.EstimateFieldsReadSize). Only legacy V3
+// segments lacking both binlogs and LoadResource column groups fall back to
+// the whole-segment size.
 func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.CollectionInfo, segment *meta.SegmentInfo, fieldID int64) int64 {
 	binlogSize := segment.GetFieldBinlogSize(fieldID)
 	if !meta.SupportsFieldProjection(segment) {

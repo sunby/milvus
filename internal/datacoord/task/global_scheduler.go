@@ -178,6 +178,19 @@ func (slots *indexSlots) release(task Task) {
 	slots.mu.Unlock()
 }
 
+// track idempotently records an active in-progress index task without
+// blocking on the admission limit (e.g. a recovered Retry build that
+// transitions to InProgress when result publication hits a transient error).
+func (slots *indexSlots) track(task Task) {
+	if task.GetTaskType() != taskcommon.Index {
+		return
+	}
+	id := task.GetTaskID()
+	slots.mu.Lock()
+	slots.active[id] = struct{}{}
+	slots.mu.Unlock()
+}
+
 // taskBackoff records how often a task failed on a worker and when it may be
 // dispatched again. Entries are replaced wholesale (copy-on-write) so readers
 // never observe a partially updated value.
@@ -854,6 +867,9 @@ func (s *globalTaskScheduler) finishCheck(task Task) {
 		task.DropTaskOnWorker(s.cluster)
 		s.removeTask(task.GetTaskID())
 	default:
+		if task.GetTaskState() == taskcommon.InProgress {
+			s.indexSlots.track(task)
+		}
 		if s.queryPollInterval > 0 {
 			s.nextChecks.Insert(task.GetTaskID(), time.Now().Add(s.queryPollInterval))
 		}
