@@ -679,7 +679,7 @@ func (s *StorageVersionUpgradePolicySuite) TestTriggerFormatRefreshNoInfiniteLoo
 		State:          commonpb.SegmentState_Flushed,
 		NumOfRows:      1000,
 		StorageVersion: storage.StorageV3,
-		ManifestPath:   "manifest-201",
+		ManifestPath:   `{"ver":1,"base_path":"files/insert_log/100/10/201"}`,
 		Binlogs:        []*datapb.FieldBinlog{{FieldID: 0, ChildFields: []int64{100}, Format: "vortex"}},
 	})
 	segMismatched := meta.NewSegmentInfo(&datapb.SegmentInfo{
@@ -691,7 +691,7 @@ func (s *StorageVersionUpgradePolicySuite) TestTriggerFormatRefreshNoInfiniteLoo
 		State:          commonpb.SegmentState_Flushed,
 		NumOfRows:      1000,
 		StorageVersion: storage.StorageV3,
-		ManifestPath:   "manifest-202",
+		ManifestPath:   `{"ver":1,"base_path":"files/insert_log/100/10/202"}`,
 		Binlogs:        []*datapb.FieldBinlog{{FieldID: 0, ChildFields: []int64{100}, Format: "parquet"}},
 	})
 	s.setPolicyMeta(collID, coll, map[UniqueID]*meta.SegmentInfo{

@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -2231,9 +2232,10 @@ func TestListSegments_V3StripsStatsFiles(t *testing.T) {
 	kv := newCatalogCompactionTargetMemoryKV()
 	catalog := NewCatalog(kv, "files", "")
 
+	committedManifest := storagev2.MarshalManifestPath("files/insert_log/2/1/1", 1)
 	legacy := &datapb.SegmentInfo{
 		ID: 1, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
-		StorageVersion: storage.StorageV3, ManifestPath: "manifest",
+		StorageVersion: storage.StorageV3, ManifestPath: committedManifest,
 		TextStatsLogs: map[int64]*datapb.TextIndexStats{
 			100: {
 				FieldID: 100, BuildID: 10, Version: 2, LogSize: 111, MemorySize: 222, CurrentScalarIndexVersion: 4,
@@ -2294,8 +2296,10 @@ func TestListSegments_V3StripsStatsFiles(t *testing.T) {
 		storageVersion int64
 		manifestPath   string
 	}{
-		{name: "v2_with_manifest_path", id: 2, storageVersion: storage.StorageV2, manifestPath: "manifest"},
+		{name: "v2_with_manifest_path", id: 2, storageVersion: storage.StorageV2, manifestPath: committedManifest},
 		{name: "v3_without_manifest_path", id: 3, storageVersion: storage.StorageV3, manifestPath: ""},
+		{name: "v3_earliest_manifest", id: 4, storageVersion: storage.StorageV3, manifestPath: storagev2.MarshalManifestPath("files/insert_log/2/1/4", storagev2.ManifestEarliest)},
+		{name: "v3_malformed_manifest", id: 5, storageVersion: storage.StorageV3, manifestPath: "manifest"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mismatchKV := newCatalogCompactionTargetMemoryKV()

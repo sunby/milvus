@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -117,10 +119,15 @@ func isV3Segment(segment *datapb.SegmentInfo) bool {
 	return segment.GetManifestPath() != ""
 }
 
-// isV3ManifestSegment reports whether segment's stats files are owned by a V3
-// manifest and cleaned by V3 prefix GC (matching metacache and GC predicates).
+// isV3ManifestSegment reports whether segment carries a committed V3 manifest
+// revision (non-empty base_path and ver > ManifestEarliest) whose stats files
+// are manifest-owned and cleaned by V3 prefix GC (matching metacache and GC).
 func isV3ManifestSegment(segment *datapb.SegmentInfo) bool {
-	return segment.GetStorageVersion() == storage.StorageV3 && segment.GetManifestPath() != ""
+	if segment.GetStorageVersion() != storage.StorageV3 || segment.GetManifestPath() == "" {
+		return false
+	}
+	base, version, err := storagev2.UnmarshalManifestPath(segment.GetManifestPath())
+	return err == nil && strings.TrimSpace(base) != "" && version > storagev2.ManifestEarliest
 }
 
 // clearV3StatsFiles drops unused file-path slices from V3 TextStatsLogs and
