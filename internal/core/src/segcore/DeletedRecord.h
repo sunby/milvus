@@ -52,9 +52,10 @@ struct Comparator {
 using SortedDeleteList =
     folly::ConcurrentSkipList<std::pair<Timestamp, Offset>, Comparator>;
 
-static int32_t DELETE_PAIR_SIZE = sizeof(std::pair<Timestamp, Offset>);
+inline constexpr int32_t DELETE_PAIR_SIZE =
+    sizeof(std::pair<Timestamp, Offset>);
 // a node of EarliestDeleteIndex plus its bucket pointer
-static int32_t EARLIEST_DELETE_TS_ENTRY_SIZE =
+inline constexpr int32_t EARLIEST_DELETE_TS_ENTRY_SIZE =
     sizeof(std::pair<Offset, Timestamp>) + 2 * sizeof(void*);
 
 // atomic snapshot for fast path query optimization

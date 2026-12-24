@@ -113,6 +113,13 @@ fi
 : "${USE_PCH:="ON"}"
 : "${USE_UNITY_BUILD:="OFF"}"
 : "${USE_SPLIT_DWARF:="OFF"}"
+if [[ -z "${TREAT_WARNINGS_AS_ERRORS:-}" ]]; then
+  if [[ "${CI:-}" == "true" || -n "${JENKINS_URL:-}" ]]; then
+    TREAT_WARNINGS_AS_ERRORS="ON"
+  else
+    TREAT_WARNINGS_AS_ERRORS="OFF"
+  fi
+fi
 
 while getopts "p:t:s:n:a:T:y:x:G:f:S:R:ulcbZh" arg; do
   case $arg in
@@ -343,6 +350,7 @@ ${CMAKE_EXTRA_ARGS} \
 -DMILVUS_USE_PCH=${USE_PCH} \
 -DMILVUS_UNITY_BUILD=${USE_UNITY_BUILD} \
 -DMILVUS_USE_SPLIT_DWARF=${USE_SPLIT_DWARF} \
+-DMILVUS_TREAT_WARNINGS_AS_ERRORS=${TREAT_WARNINGS_AS_ERRORS} \
 -DMILVUS_CARGO_TARGET_ROOT=${MILVUS_CARGO_TARGET_ROOT:-} "
 # Azure build variables removed as we now use Arrow with Azure support directly
 CMAKE_CMD=${CMAKE_CMD}"${CPP_SRC_DIR}"

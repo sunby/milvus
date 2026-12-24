@@ -36,12 +36,12 @@ JsonStatsParquetWriter::JsonStatsParquetWriter(
     size_t batch_size,
     std::shared_ptr<parquet::WriterProperties> writer_props,
     size_t max_batch_bytes)
-    : fs_(fs),
-      storage_config_(storage_config),
+    : writer_props_(writer_props),
       buffer_size_(buffer_size),
       batch_size_(batch_size),
       max_batch_bytes_(max_batch_bytes),
-      writer_props_(writer_props),
+      fs_(fs),
+      storage_config_(storage_config),
       unflushed_row_count_(0),
       all_row_count_(0) {
 }

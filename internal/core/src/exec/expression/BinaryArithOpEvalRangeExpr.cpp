@@ -1513,15 +1513,14 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
         }
     }
 
-    auto execute_sub_batch =
-        [ compare_length,
-          nested_index ]<FilterType filter_type = FilterType::sequential>(
-            const ArrayType* data,
-            ValidityView valid_data,
-            const int32_t* offsets,
-            const int size,
-            TargetBitmapView res,
-            TargetBitmapView valid_res) {
+    auto execute_sub_batch = [&]<FilterType filter_type =
+                                     FilterType::sequential>(
+        const ArrayType* data,
+        ValidityView valid_data,
+        const int32_t* offsets,
+        const int size,
+        TargetBitmapView res,
+        TargetBitmapView valid_res) {
         if (data == nullptr) {
             return;
         }

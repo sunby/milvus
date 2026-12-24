@@ -1260,15 +1260,9 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
             UnaryCompareContext context{
                 like_matcher.has_value() ? &like_matcher.value() : nullptr,
                 regex_matcher.has_value() ? &regex_matcher.value() : nullptr};
-            auto shared_executor = [op_type,
-                                    val,
-                                    array_index,
-                                    &numeric_bound,
-                                    &res_view,
-                                    &valid_res_view,
-                                    &context](milvus::BsonView bson,
-                                              uint32_t row_id,
-                                              uint32_t value_offset) {
+            auto shared_executor = [&](milvus::BsonView bson,
+                                       uint32_t row_id,
+                                       uint32_t value_offset) {
                 auto set_unknown = [&](uint32_t row_id) {
                     res_view[row_id] = valid_res_view[row_id] = false;
                 };
@@ -1513,8 +1507,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForIndex() {
         return res;
     }
     auto op_type = expr_->op_type_;
-    auto execute_sub_batch = [this, op_type](
-                                 const index::IScalarPredicateReader<
+    auto execute_sub_batch = [&](const index::IScalarPredicateReader<
                                      ReaderType>* index_ptr,
                                  const IndexInnerType& stored_val) {
         const ReaderType val = stored_val;

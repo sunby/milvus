@@ -377,8 +377,28 @@ DiskSlotFile::Put(ExprCacheSignature signature,
          bitset_bytes_},
         {const_cast<void*>(static_cast<const void*>(valid.data())),
          bitset_bytes_}};
-    if (::pwritev(fd_, buffers, 3, offset) !=
-        static_cast<ssize_t>(slot_size_)) {
+    bool write_ok = false;
+#if defined(__APPLE__)
+    if (__builtin_available(macOS 11.0, *)) {
+        write_ok = ::pwritev(fd_, buffers, 3, offset) ==
+                   static_cast<ssize_t>(slot_size_);
+    } else {
+        off_t cur = offset;
+        write_ok = true;
+        for (const auto& buf : buffers) {
+            if (::pwrite(fd_, buf.iov_base, buf.iov_len, cur) !=
+                static_cast<ssize_t>(buf.iov_len)) {
+                write_ok = false;
+                break;
+            }
+            cur += static_cast<off_t>(buf.iov_len);
+        }
+    }
+#else
+    write_ok =
+        ::pwritev(fd_, buffers, 3, offset) == static_cast<ssize_t>(slot_size_);
+#endif
+    if (!write_ok) {
         return;
     }
     lock.lock();

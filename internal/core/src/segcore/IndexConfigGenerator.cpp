@@ -41,8 +41,8 @@ VecIndexConfig::VecIndexConfig(const int64_t max_index_row_cout,
                                const SegcoreConfig& config,
                                const SegmentType& segment_type,
                                const bool is_sparse)
-    : max_index_row_count_(max_index_row_cout),
-      config_(config),
+    : config_(config),
+      max_index_row_count_(max_index_row_cout),
       is_sparse_(is_sparse) {
     origin_index_type_ = index_meta_.GetIndexType();
     metric_type_ = index_meta_.GeMetricType();

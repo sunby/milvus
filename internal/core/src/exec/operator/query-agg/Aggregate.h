@@ -35,12 +35,10 @@ struct AggregateFunctionContext {
 
 class Aggregate {
  protected:
-    explicit Aggregate(DataType result_type) : result_type_(result_type) {
+    explicit Aggregate(DataType /*result_type*/) {
     }
 
  private:
-    const DataType result_type_;
-
     // Byte position of null flag in group row.
     int32_t nullByte_;
     uint8_t nullMask_;

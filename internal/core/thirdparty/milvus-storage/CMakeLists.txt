@@ -121,4 +121,4 @@ set( MILVUS_STORAGE_INCLUDE_DIR ${milvus-storage_SOURCE_DIR}/cpp/include CACHE I
 # Add the milvus-storage include directory to the target's interface include directories
 # This ensures that consumers of milvus-storage can find <arrow/c/abi.h> which is bundled
 # inside the milvus-storage include directory
-target_include_directories(milvus-storage PUBLIC ${MILVUS_STORAGE_INCLUDE_DIR})
+target_include_directories(milvus-storage SYSTEM PUBLIC ${MILVUS_STORAGE_INCLUDE_DIR})

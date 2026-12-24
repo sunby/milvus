@@ -43,7 +43,7 @@ namespace milvus {
 class PreparedGeometry {
  public:
     // Default constructor creates invalid prepared geometry
-    PreparedGeometry() : prepared_(nullptr), ctx_(nullptr) {
+    PreparedGeometry() : ctx_(nullptr), prepared_(nullptr) {
     }
 
     /**

@@ -254,8 +254,12 @@ CloseReader(CPackedReader c_packed_reader) {
         auto packed_reader =
             static_cast<milvus_storage::PackedRecordBatchReader*>(
                 c_packed_reader);
-        packed_reader->Close();
+        auto status = packed_reader->Close();
         delete packed_reader;
+        if (!status.ok()) {
+            return milvus::FailureCStatus(milvus::ErrorCode::FileReadFailed,
+                                          status.ToString());
+        }
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

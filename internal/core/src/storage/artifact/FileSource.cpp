@@ -86,13 +86,6 @@ LoadPriority(const LoadOptions& options) {
     return milvus::ResolveLoadPriority(options.op_ctx);
 }
 
-ThreadPoolPriority
-PoolPriority(const LoadOptions& options) {
-    return LoadPriority(options) == milvus::proto::common::LoadPriority::HIGH
-               ? ThreadPoolPriority::HIGH
-               : ThreadPoolPriority::LOW;
-}
-
 folly::CancellationToken
 CancellationToken(const LoadOptions& options) {
     return options.op_ctx == nullptr ? folly::CancellationToken()

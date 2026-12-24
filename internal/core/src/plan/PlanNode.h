@@ -503,9 +503,9 @@ class RescoresNode : public PlanNode {
         const proto::plan::ScoreOption& option,
         const std::vector<PlanNodePtr>& sources = std::vector<PlanNodePtr>{})
         : PlanNode(id),
-          scorers_(std::move(scorers)),
           option_(std::move(option)),
-          sources_{std::move(sources)} {
+          sources_{std::move(sources)},
+          scorers_(std::move(scorers)) {
     }
 
     RowTypePtr

@@ -534,7 +534,7 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
             value_type_ == DataType::INT64 &&
             std::any_of(expr_->vals_.begin(),
                         expr_->vals_.end(),
-                        [this](const auto& value) {
+                        [](const auto& value) {
                             return !IsInt64SafeForJsonDoubleIndex(
                                 value.int64_val());
                         })) {

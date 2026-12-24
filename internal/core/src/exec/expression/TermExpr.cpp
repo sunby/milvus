@@ -747,7 +747,6 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
                                        ValueType>;
     auto* input = context.get_offset_input();
     const auto& bitmap_input = context.get_bitmap_input();
-    FieldId field_id = expr_->column_.field_id_;
     if (!has_offset_input_ && exec_path_ == ExprExecPath::JsonStats) {
         milvus::ScopedTimer timer("term_json_by_stats", [this](double us) {
             json_filter_stats_latency_us_ += us;
@@ -1124,16 +1123,15 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
     const auto str_set_elem = cached_str_set_elem_;
 
     int processed_cursor = 0;
-    auto execute_sub_batch =
-        [&processed_cursor, &bitmap_input, &simd_filter_fn,
-         str_set_elem ]<FilterType filter_type = FilterType::sequential>(
-            const T* data,
-            ValidityView valid_data,
-            const int32_t* offsets,
-            const int size,
-            TargetBitmapView res,
-            TargetBitmapView valid_res,
-            const std::shared_ptr<MultiElement>& vals) {
+    auto execute_sub_batch = [&]<FilterType filter_type =
+                                     FilterType::sequential>(
+        const T* data,
+        ValidityView valid_data,
+        const int32_t* offsets,
+        const int size,
+        TargetBitmapView res,
+        TargetBitmapView valid_res,
+        const std::shared_ptr<MultiElement>& vals) {
         if (data == nullptr) {
             processed_cursor += size;
             return;

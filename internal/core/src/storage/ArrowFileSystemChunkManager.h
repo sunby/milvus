@@ -54,41 +54,41 @@ class ArrowFileSystemChunkManager : public ChunkManager {
     void
     Remove(const std::string& filepath) override;
 
-    virtual uint64_t
-    Read(const std::string& filepath, void* buf, uint64_t len);
+    uint64_t
+    Read(const std::string& filepath, void* buf, uint64_t len) override;
 
-    virtual void
-    Write(const std::string& filepath, void* buf, uint64_t len);
+    void
+    Write(const std::string& filepath, void* buf, uint64_t len) override;
 
-    virtual uint64_t
+    uint64_t
     Read(const std::string& filepath,
          uint64_t offset,
          void* buf,
-         uint64_t len) {
+         uint64_t len) override {
         ThrowInfo(NotImplemented, GetName() + "Read with offset not implement");
     }
 
-    virtual void
+    void
     Write(const std::string& filepath,
           uint64_t offset,
           void* buf,
-          uint64_t len) {
+          uint64_t len) override {
         ThrowInfo(NotImplemented,
                   GetName() + "Write with offset not implement");
     }
 
-    virtual std::string
-    GetName() const {
+    std::string
+    GetName() const override {
         return "ArrowFileSystemChunkManager";
     }
 
-    virtual std::string
-    GetRootPath() const {
+    std::string
+    GetRootPath() const override {
         return remote_root_path_;
     }
 
-    virtual std::string
-    GetBucketName() const {
+    std::string
+    GetBucketName() const override {
         return default_bucket_name_;
     }
 

@@ -138,8 +138,6 @@ InterimSealedIndexTranslator::InterimSealedIndexTranslator(
       build_config_(build_config),
       dim_(dim),
       is_sparse_(is_sparse),
-      vec_data_type_(vec_data_type),
-      build_threshold_(build_threshold),
       index_key_(fmt::format("seg_{}_ii_{}", segment_id, field_id)),
       meta_(milvus::cachinglayer::StorageType::MEMORY,
             milvus::cachinglayer::CellIdMappingMode::ALWAYS_ZERO,
@@ -149,7 +147,9 @@ InterimSealedIndexTranslator::InterimSealedIndexTranslator(
             milvus::segcore::getCacheWarmupPolicy(warmup_policy,
                                                   /* is_vector */ true,
                                                   /* is_index */ true),
-            /* support_eviction */ false) {
+            /* support_eviction */ false),
+      vec_data_type_(vec_data_type),
+      build_threshold_(build_threshold) {
     AssertInfo(vec_data_ != nullptr, "interim vector column is null");
     AssertInfo(vec_data_->NumRows() <=
                    static_cast<size_t>(std::numeric_limits<int64_t>::max()),

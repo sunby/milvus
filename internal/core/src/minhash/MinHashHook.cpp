@@ -89,19 +89,18 @@ cpu_support_avx2() {
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
+#ifndef __APPLE__
 bool
 cpu_support_sve() {
 #ifdef _MSC_VER
     // Windows ARM doesn't expose SVE via IsProcessorFeaturePresent
-    return false;
-#elif defined(__APPLE__)
-    // Apple Silicon doesn't support SVE
     return false;
 #else
     unsigned long hwcap = getauxval(AT_HWCAP);
     return (hwcap & HWCAP_SVE) != 0;
 #endif
 }
+#endif
 
 bool
 cpu_support_neon() {

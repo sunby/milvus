@@ -40,7 +40,7 @@ class VortexPlanner;
 
 namespace milvus {
 
-class OpContext;
+struct OpContext;
 
 namespace cachinglayer {
 template <typename T>

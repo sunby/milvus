@@ -49,8 +49,8 @@ struct FieldDataInfo {
                   bool in_load_list = false,
                   std::string shard = "")
         : field_id(field_id),
-          row_count(row_count),
           main_field_id(main_field_id),
+          row_count(row_count),
           mmap_dir_path(std::move(mmap_dir_path)),
           in_load_list(in_load_list),
           shard(std::move(shard)) {

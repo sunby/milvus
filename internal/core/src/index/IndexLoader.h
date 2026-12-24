@@ -19,7 +19,7 @@
 #include "index/contracts/IIndex.h"
 
 namespace milvus {
-class OpContext;
+struct OpContext;
 }  // namespace milvus
 
 namespace milvus::index {

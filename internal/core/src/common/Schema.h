@@ -42,7 +42,6 @@
 namespace milvus {
 
 using ArrowSchemaPtr = std::shared_ptr<arrow::Schema>;
-static int64_t debug_id = START_USER_FIELDID;
 
 std::optional<FieldId>
 ParseFieldIdColumnName(const std::string& column_name);

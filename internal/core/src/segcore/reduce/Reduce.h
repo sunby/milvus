@@ -42,8 +42,8 @@ class ReduceHelper {
         : search_results_(search_results),
           plan_(plan),
           placeholder_group_(placeholder_group),
-          slice_nqs_(slice_nqs, slice_nqs + slice_num),
           slice_topKs_(slice_topKs, slice_topKs + slice_num),
+          slice_nqs_(slice_nqs, slice_nqs + slice_num),
           trace_ctx_(trace_ctx),
           op_ctx_(op_ctx) {
         Initialize();

@@ -29,7 +29,7 @@ namespace exec {
 class VectorHasher {
  public:
     VectorHasher(DataType data_type, column_index_t column_idx)
-        : channel_type_(data_type), channel_idx_(column_idx) {
+        : channel_idx_(column_idx), channel_type_(data_type) {
     }
 
     static std::unique_ptr<VectorHasher>

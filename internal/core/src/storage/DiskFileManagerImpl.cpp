@@ -981,7 +981,6 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
     bool nullable = false;
     uint64_t total_num_rows = 0;
     std::vector<uint8_t> valid_bitmap;
-    int64_t part_chunk_offset = 0;
 
     // Consumes one batch: accumulate row/validity bookkeeping, then append
     // the batch to the local raw-data file. The validity bitmap grows
@@ -1145,7 +1144,6 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
             valid_bitmap.resize((total_num_rows + 7) / 8, 0);
         }
 
-        int64_t chunk_offset = 0;
         for (auto& field_data : field_datas) {
             consume_field_data(field_data);
         }

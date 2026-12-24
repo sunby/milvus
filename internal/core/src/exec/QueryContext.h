@@ -168,6 +168,8 @@ class QueryContext : public Context {
                      connector_configs = {},
                  int64_t entity_ttl_physical_time_us = 0)
         : Context(ContextScope::QUERY),
+          executor_(executor),
+          query_config_(query_config),
           query_id_(query_id),
           segment_(segment),
           active_count_(active_count),
@@ -179,8 +181,6 @@ class QueryContext : public Context {
                         milvus::segcore::TimestampToPhysicalMs(timestamp)) *
                         1000),
           collection_ttl_timestamp_(collection_ttl),
-          query_config_(query_config),
-          executor_(executor),
           consistency_level_(consistency_level),
           plan_options_(plan_options) {
     }

@@ -400,7 +400,7 @@ jobs:
           CONAN_EXTRA="$CONAN_EXTRA -c tools.build:jobs=${jobs}"
           export CONAN_EXTRA
 
-          make build-cpp mode="${INPUT_BUILD_TYPE:-Release}"
+          TREAT_WARNINGS_AS_ERRORS=ON make build-cpp mode="${INPUT_BUILD_TYPE:-Release}"
 
       - name: Print build summary
         run: |

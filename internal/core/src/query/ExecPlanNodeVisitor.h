@@ -45,10 +45,12 @@ GetColumnVectorForTest(const VectorPtr& result) {
         return convert_vector;
     }
 
-    if (result != nullptr &&
-        std::string_view(typeid(*result).name()) ==
+    if (result != nullptr) {
+        const auto& value = *result;
+        if (std::string_view(typeid(value).name()) ==
             std::string_view(typeid(ColumnVector).name())) {
-        return std::static_pointer_cast<ColumnVector>(result);
+            return std::static_pointer_cast<ColumnVector>(result);
+        }
     }
 
     return milvus::exec::GetColumnVector(result);

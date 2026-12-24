@@ -4533,8 +4533,6 @@ ArrowNestedListToScalarFieldProto(
                       expected_element_type,
                       actual_element_type);
         }
-        const auto start = list_array->value_offset(row_index);
-        const auto end = list_array->value_offset(row_index + 1);
         // TODO(local-format): Preserve nullable scalar leaves when completing
         // native Vortex nested ARRAY normalization; keep Raw behavior unchanged.
         return ArrowListToScalarFieldProto(list_array, row_index, false);

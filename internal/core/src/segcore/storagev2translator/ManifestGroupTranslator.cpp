@@ -107,7 +107,6 @@ ManifestGroupTranslator::ManifestGroupTranslator(
     : segment_id_(segment_id),
       group_chunk_type_(group_chunk_type),
       column_group_index_(column_group_index),
-      chunk_reader_(std::move(chunk_reader)),
       key_(cache_key_suffix.empty()
                ? fmt::format("seg_{}_cg_{}", segment_id, column_group_index)
                : fmt::format("seg_{}_cg_{}_{}",
@@ -117,7 +116,7 @@ ManifestGroupTranslator::ManifestGroupTranslator(
       field_metas_(field_metas),
       physical_column_field_ids_(std::move(physical_column_field_ids)),
       struct_projections_(std::move(struct_projections)),
-      mmap_dir_path_(mmap_dir_path),
+      chunk_reader_(std::move(chunk_reader)),
       meta_(num_fields,
             use_mmap ? milvus::cachinglayer::StorageType::DISK
                      : milvus::cachinglayer::StorageType::MEMORY,
@@ -157,6 +156,7 @@ ManifestGroupTranslator::ManifestGroupTranslator(
                                        return field.second.get_data_type() ==
                                               DataType::ARRAY;
                                    })),
+      mmap_dir_path_(mmap_dir_path),
       writeback_mode_(writeback_mode),
       load_priority_(load_priority),
       enable_async_load_(enable_async_load),

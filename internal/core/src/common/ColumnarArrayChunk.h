@@ -614,7 +614,6 @@ class ColumnarArrayChunk final : public Chunk {
             case DataType::INT32: {
                 auto* data = output.mutable_int_data()->mutable_data();
                 data->Reserve(ProtoReserveSize(element_count));
-                const auto& chunk = static_cast<const FixedWidthChunk&>(child);
                 for (size_t i = begin_index; i < end_index; ++i) {
                     const auto valid =
                         !leaf_nullable || child.isValid(static_cast<int>(i));

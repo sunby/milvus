@@ -88,8 +88,8 @@ class Array {
           const uint32_t* offsets_ptr,
           const uint64_t* element_valid_data,
           bool element_nullable)
-        : size_(size),
-          length_(len),
+        : length_(len),
+          size_(size),
           element_type_(element_type),
           element_nullable_(element_nullable) {
         data_ = std::make_unique<char[]>(size);

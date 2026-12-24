@@ -55,6 +55,22 @@ function(milvus_enable_cpp_compile_checks directory)
             "$<$<COMPILE_LANGUAGE:CXX>:-Werror=narrowing>"
             "$<$<COMPILE_LANGUAGE:CXX>:-Werror=invalid-pch>")
     endif()
+    if(MILVUS_TREAT_WARNINGS_AS_ERRORS AND
+       CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+        list(APPEND check_flags
+            "$<$<COMPILE_LANGUAGE:CXX>:-Wall>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Wno-error=deprecated-declarations>")
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            # GCC's -Wall includes -Wmaybe-uninitialized (known false positives)
+            # and -Wsign-compare (Clang puts -Wsign-compare in -Wextra; keep it
+            # non-fatal here so -Wall -Werror aligns across GCC/Clang until the
+            # existing sign-compare sites are cleaned up in a follow-up PR).
+            list(APPEND check_flags
+                "$<$<COMPILE_LANGUAGE:CXX>:-Wno-error=maybe-uninitialized>"
+                "$<$<COMPILE_LANGUAGE:CXX>:-Wno-error=sign-compare>")
+        endif()
+    endif()
     if(NOT check_flags)
         return()
     endif()

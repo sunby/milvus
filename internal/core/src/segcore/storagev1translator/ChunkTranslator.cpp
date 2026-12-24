@@ -83,14 +83,12 @@ ChunkTranslator::ChunkTranslator(
     milvus::proto::common::LoadPriority load_priority,
     const std::string& warmup_policy,
     MmapChunkWritebackMode writeback_mode)
-    : segment_id_(segment_id),
+    : file_infos_(std::move(file_infos)),
+      segment_id_(segment_id),
       field_id_(field_data_info.field_id),
-      field_meta_(field_meta),
       key_(fmt::format("seg_{}_f_{}", segment_id, field_meta.get_id().get())),
       use_mmap_(use_mmap),
       mmap_populate_(mmap_populate),
-      file_infos_(std::move(file_infos)),
-      mmap_dir_path_(field_data_info.mmap_dir_path),
       meta_(use_mmap ? milvus::cachinglayer::StorageType::DISK
                      : milvus::cachinglayer::StorageType::MEMORY,
             milvus::cachinglayer::CellIdMappingMode::IDENTICAL,
@@ -105,6 +103,8 @@ ChunkTranslator::ChunkTranslator(
                 /* in_load_list*/ field_data_info.in_load_list),
             /* support_eviction */ true,
             field_data_info.shard),
+      field_meta_(field_meta),
+      mmap_dir_path_(field_data_info.mmap_dir_path),
       writeback_mode_(writeback_mode),
       load_priority_(load_priority) {
     AssertInfo(!SystemProperty::Instance().IsSystem(FieldId(field_id_)),

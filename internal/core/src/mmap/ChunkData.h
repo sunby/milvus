@@ -40,7 +40,7 @@ struct FixedLengthChunk {
     FixedLengthChunk() = delete;
     explicit FixedLengthChunk(const uint64_t size,
                               storage::MmapChunkDescriptorPtr descriptor)
-        : mmap_descriptor_(descriptor), size_(size) {
+        : size_(size), mmap_descriptor_(descriptor) {
         auto mcm = storage::MmapManager::GetInstance().GetMmapChunkManager();
         data_ = (Type*)(mcm->Allocate(mmap_descriptor_, sizeof(Type) * size));
         if (!(data_ != nullptr)) {
@@ -113,7 +113,7 @@ struct VariableLengthChunk {
     VariableLengthChunk() = delete;
     explicit VariableLengthChunk(const uint64_t size,
                                  storage::MmapChunkDescriptorPtr descriptor)
-        : mmap_descriptor_(descriptor), size_(size) {
+        : size_(size), mmap_descriptor_(descriptor) {
         data_ = FixedVector<ChunkViewType<Type>>(size);
     };
     inline void

@@ -47,6 +47,7 @@ define_option(BUILD_SERVER_COVERAGE "Instrument the running server for E2E cover
 define_option(WITH_GPU "Build with GPU support" OFF)
 define_option(USE_ASAN "Build C/C++ code with AddressSanitizer" OFF)
 define_option(USE_TSAN "Build C/C++ code with ThreadSanitizer" OFF)
+define_option(MILVUS_TREAT_WARNINGS_AS_ERRORS "Treat first-party C++ compiler warnings as errors" OFF)
 
 #----------------------------------------------------------------------
 set_option_category("Thirdparty")

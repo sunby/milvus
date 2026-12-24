@@ -468,7 +468,6 @@ RTreeIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     const auto& state = std::any_cast<const std::shared_ptr<PackedRTreeState>&>(
         plan.load_context);
     AssertInfo(state != nullptr, "RTree packed load context is null");
-    const auto& directory = state->targets.directory;
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     std::shared_ptr<RTreeQueryEngine> engine;
     auto local_io = [&] {

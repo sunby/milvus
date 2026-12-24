@@ -26,9 +26,9 @@ if ( EMBEDDED_MILVUS )
 endif()
 
 include_directories(${MILVUS_ENGINE_SRC})
-include_directories(${MILVUS_THIRDPARTY_SRC})
+include_directories(SYSTEM ${MILVUS_THIRDPARTY_SRC})
 
-include_directories(
+include_directories(SYSTEM
     ${KNOWHERE_INCLUDE_DIR}
     ${SIMDJSON_INCLUDE_DIR}
     ${TANTIVY_INCLUDE_DIR}

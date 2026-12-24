@@ -99,7 +99,7 @@ class File {
     }
 
     explicit File(int fd, FILE* fs, const std::string& filepath)
-        : fd_(fd), filepath_(filepath), fs_(fs) {
+        : fd_(fd), fs_(fs), filepath_(filepath) {
     }
     int fd_{-1};
     FILE* fs_;

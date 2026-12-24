@@ -59,17 +59,16 @@ class Task : public std::enable_shared_from_this<Task> {
 
     Task(const std::string& task_id,
          plan::PlanFragment plan_fragment,
-         int destination,
+         int /*destination*/,
          std::shared_ptr<QueryContext> query_ctx,
          ConsumerSupplier consumer_supplier,
          std::function<void(std::exception_ptr)> on_error)
         : uuid_{MakeUuid()},
           taskid_(task_id),
           plan_fragment_(std::move(plan_fragment)),
-          destination_(destination),
           query_context_(std::move(query_ctx)),
-          consumer_supplier_(std::move(consumer_supplier)),
-          on_error_(on_error) {
+          on_error_(on_error),
+          consumer_supplier_(std::move(consumer_supplier)) {
     }
 
     ~Task() {
@@ -140,8 +139,6 @@ class Task : public std::enable_shared_from_this<Task> {
     std::string taskid_;
 
     plan::PlanFragment plan_fragment_;
-
-    int destination_;
 
     std::shared_ptr<QueryContext> query_context_;
 

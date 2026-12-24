@@ -231,11 +231,11 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/milvus-sanitizer"
         DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 include( FetchContent )
 
-include_directories( thirdparty )
+include_directories( SYSTEM thirdparty )
 # Header-only FM-index (vendored under thirdparty/fmindex, exempt from the src
 # clang-format check). The extra root preserves the "index/fmindex/..." include
 # prefix the headers and the wrapper use, so nothing else needs to change.
-include_directories( thirdparty/fmindex )
+include_directories( SYSTEM thirdparty/fmindex )
 
 set( FETCHCONTENT_BASE_DIR ${MILVUS_BINARY_DIR}/3rdparty_download )
 set( FETCHCONTENT_QUIET OFF )

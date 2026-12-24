@@ -433,7 +433,6 @@ class SegmentGrowingImpl : public SegmentGrowing {
           index_meta_(indexMeta),
           insert_record_(
               *schema_, segcore_config.get_chunk_rows(), mmap_descriptor_),
-          id_(segment_id),
           deleted_record_(
               &insert_record_,
               [this](const std::vector<PkType>& pks,
@@ -442,7 +441,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
                                               const Timestamp ts)>& callback) {
                   this->search_batch_pks(pks, timestamps, false, callback);
               },
-              segment_id) {
+              segment_id),
+          id_(segment_id) {
         growing_indexes_.Initialize(
             *schema_,
             index_meta_,

@@ -93,9 +93,7 @@ class TextLobSpillover {
     TextLobSpillover(int64_t segment_id,
                      FieldId field_id,
                      const std::string& base_path)
-        : segment_id_(segment_id),
-          field_id_(field_id),
-          path_(BuildPath(base_path, segment_id, field_id)),
+        : path_(BuildPath(base_path, segment_id, field_id)),
           fd_(-1),
           current_offset_(0) {
         // Create parent directories if needed
@@ -271,8 +269,6 @@ class TextLobSpillover {
     }
 
  private:
-    int64_t segment_id_;
-    FieldId field_id_;
     std::string path_;
 
     int fd_;

@@ -530,9 +530,9 @@ InvertedIndexReader<T>::IsNotNull() const {
     return storage.valid_bitmap_.clone();
 }
 
-#define INSTANTIATE_INVERTED_READER(T)      \
-    template class InvertedIndexStorage<T>; \
-    template class InvertedIndex<T>;        \
+#define INSTANTIATE_INVERTED_READER(T)       \
+    template struct InvertedIndexStorage<T>; \
+    template class InvertedIndex<T>;         \
     template class InvertedIndexReader<T>;
 INSTANTIATE_INVERTED_READER(bool)
 INSTANTIATE_INVERTED_READER(int8_t)

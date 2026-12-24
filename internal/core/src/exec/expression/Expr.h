@@ -644,14 +644,14 @@ class SegmentExpr : public Expr {
           segment_(const_cast<segcore::SegmentInternalInterface*>(segment)),
           snapshot_(snapshot),
           field_id_(field_id),
+          batch_size_(batch_size),
           nested_path_(nested_path),
           value_type_(value_type),
           allow_any_json_cast_type_(allow_any_json_cast_type),
-          active_count_(active_count),
-          batch_size_(batch_size),
-          consistency_level_(consistency_level),
           is_json_contains_(is_json_contains),
-          plan_options_(plan_options) {
+          plan_options_(plan_options),
+          active_count_(active_count),
+          consistency_level_(consistency_level) {
         AssertInfo(
             batch_size_ > 0,
             fmt::format("expr batch size should greater than zero, but now: {}",
@@ -4083,8 +4083,7 @@ class ExprSet {
     explicit ExprSet(const std::vector<expr::TypedExprPtr>& logical_exprs,
                      ExecContext* exec_ctx,
                      bool null_rejecting = false,
-                     ExprScope scope = ExprScope::Row)
-        : exec_ctx_(exec_ctx) {
+                     ExprScope scope = ExprScope::Row) {
         exprs_ = CompileExpressions(logical_exprs, exec_ctx, {}, false, scope);
         if (null_rejecting) {
             for (auto& compiled_expr : exprs_) {
@@ -4163,7 +4162,6 @@ class ExprSet {
 
  private:
     std::vector<std::shared_ptr<Expr>> exprs_;
-    ExecContext* exec_ctx_;
 };
 
 // Forward declaration for CreateTTLFieldFilterExpression

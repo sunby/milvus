@@ -616,7 +616,6 @@ VectorPtr
 PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
     const auto& bitmap_input = context.get_bitmap_input();
     auto* input = context.get_offset_input();
-    FieldId field_id = expr_->column_.field_id_;
     if (exec_path_ == ExprExecPath::JsonStats) {
         milvus::ScopedTimer timer(
             "binary_range_json_by_stats",
@@ -807,13 +806,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonStats(
                 TargetBitmapView target_res_view(target_res);
                 TargetBitmap target_valid(active_count_, true);
                 TargetBitmapView target_valid_view(target_valid);
-                auto shredding_executor = [val1,
-                                           val2,
-                                           lower_inclusive,
-                                           upper_inclusive,
-                                           &lower_bound,
-                                           &upper_bound](
-                                              const ColType* src,
+                auto shredding_executor = [&](const ColType* src,
                                               ValidityView valid,
                                               size_t size,
                                               TargetBitmapView res,
@@ -890,16 +883,9 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonStats(
         }
 
         // process shared data
-        auto shared_executor = [val1,
-                                val2,
-                                lower_inclusive,
-                                upper_inclusive,
-                                &lower_bound,
-                                &upper_bound,
-                                &res_view,
-                                &valid_res_view](milvus::BsonView bson,
-                                                 uint32_t row_id,
-                                                 uint32_t value_offset) {
+        auto shared_executor = [&](milvus::BsonView bson,
+                                   uint32_t row_id,
+                                   uint32_t value_offset) {
             auto set_known = [&](bool value) {
                 res_view[row_id] = value;
                 valid_res_view[row_id] = true;

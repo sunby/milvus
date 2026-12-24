@@ -22,7 +22,7 @@
 #include "index/contracts/query/IIndexReaderBase.h"
 
 namespace milvus {
-class OpContext;
+struct OpContext;
 }
 
 namespace milvus::index {

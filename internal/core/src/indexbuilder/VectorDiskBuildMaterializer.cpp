@@ -44,8 +44,6 @@
 namespace milvus::indexbuilder {
 namespace {
 
-constexpr size_t kRawHeaderSize = sizeof(uint32_t) * 2;
-
 size_t
 CheckedSize(int64_t value, const char* label) {
     if (value < 0 ||

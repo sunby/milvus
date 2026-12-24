@@ -1750,7 +1750,7 @@ SortedStorageView<std::string_view>::MarkPattern(TargetBitmap& result,
 
 #define INSTANTIATE_SORTED_READER(T)                           \
     template class sorted_reader_detail::SortedStorageView<T>; \
-    template class SortedIndexStorage<T>;                      \
+    template struct SortedIndexStorage<T>;                     \
     template class SortedIndex<T>;                             \
     template class SortedIndexReader<T>;
 INSTANTIATE_SORTED_READER(bool)
@@ -1762,7 +1762,7 @@ INSTANTIATE_SORTED_READER(float)
 INSTANTIATE_SORTED_READER(double)
 #undef INSTANTIATE_SORTED_READER
 
-template class SortedIndexStorage<std::string_view>;
+template struct SortedIndexStorage<std::string_view>;
 template class SortedIndex<std::string_view>;
 template class SortedIndexReader<std::string_view>;
 

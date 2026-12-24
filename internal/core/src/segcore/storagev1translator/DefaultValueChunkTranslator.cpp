@@ -55,8 +55,6 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
       mmap_populate_(mmap_populate),
       writeback_mode_(writeback_mode),
       mmap_dir_path_(field_data_info.mmap_dir_path),
-      field_meta_(field_meta),
-      struct_offsets_(std::move(struct_offsets)),
       meta_(use_mmap ? milvus::cachinglayer::StorageType::DISK
                      : milvus::cachinglayer::StorageType::MEMORY,
             // For default-value fields, one logical chunk per caching cell.
@@ -71,7 +69,9 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
                 /* is_index */ false,
                 /* in_load_list, set to false to reduce memory usage */ false),
             /* support_eviction */ false,
-            field_data_info.shard) {
+            field_data_info.shard),
+      field_meta_(field_meta),
+      struct_offsets_(std::move(struct_offsets)) {
     // Split rows into ~64KB cells according to value_size().
     // Fallback to single-cell if value_size() is not well-defined.
     auto vsize = this->value_size();

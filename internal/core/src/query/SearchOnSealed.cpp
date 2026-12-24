@@ -87,7 +87,6 @@ SearchOnSealedIndex(const FieldMeta& field,
 
     auto topK = search_info.topk_;
 
-    auto field_id = search_info.field_id_;
     // Element-nullable VECTOR_ARRAY supports element-level search only; the
     // reader's IdMap returns logical element ids. Embedding-list search is
     // rejected.
@@ -216,7 +215,6 @@ SearchOnSealedColumn(const FieldMeta& field,
             });
     };
 
-    auto field_id = search_info.field_id_;
     if (field.get_data_type() == DataType::VECTOR_ARRAY &&
         field.is_element_nullable() &&
         search_info.struct_element_offsets_ == nullptr) {

@@ -110,7 +110,8 @@ ExpandBytes(uint64_t bytes, double expansion) {
         return bytes;
     }
     const auto scaled = std::ceil(static_cast<long double>(bytes) * expansion);
-    return scaled >= std::numeric_limits<uint64_t>::max()
+    return scaled >= static_cast<long double>(
+                         std::numeric_limits<uint64_t>::max())
                ? std::numeric_limits<uint64_t>::max()
                : static_cast<uint64_t>(scaled);
 }

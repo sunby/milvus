@@ -567,8 +567,7 @@ AsyncReopenSegment(CTraceContext c_trace,
         auto future = milvus::futures::Future<bool>::async(
             milvus::futures::getLoadCPUExecutor(),
             milvus::futures::ExecutePriority::NORMAL,
-            [c_trace,
-             segment,
+            [segment,
              sequence_id,
              load_info = std::move(load_info),
              schema = std::move(schema)](

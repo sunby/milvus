@@ -229,12 +229,12 @@ class RowContainer {
                       "Cannot support complex data type:[ROW/JSON] in "
                       "rows container for now");
         } else {
-            static std::string null_string_val = "";
-            static std::string* null_string_val_ptr = &null_string_val;
             using T = typename milvus::TypeTraits<Type>::NativeType;
             if (!column->ValidAt(index)) {
                 row[nullByte] |= nullMask;
                 if constexpr (std::is_same_v<T, std::string>) {
+                    static std::string null_string_val = "";
+                    static std::string* null_string_val_ptr = &null_string_val;
                     *reinterpret_cast<std::string**>(row + offset) =
                         null_string_val_ptr;
                 } else {

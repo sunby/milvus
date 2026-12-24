@@ -657,22 +657,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     storage::WaitAllFutures(load_group_futures);
 }
 
-static std::string
-FormatRuntimeFieldIds(
-    const std::shared_ptr<const ChunkedSegmentSealedImpl::RuntimeResourceState>&
-        runtime) {
-    if (runtime == nullptr) {
-        return "[]";
-    }
-    std::vector<int64_t> ids;
-    ids.reserve(runtime->fields.size());
-    for (const auto& [field_id, _] : runtime->fields) {
-        ids.push_back(field_id.get());
-    }
-    std::sort(ids.begin(), ids.end());
-    return fmt::format("{}", ids);
-}
-
 namespace {
 
 struct ColumnGroupMaterializationParams {
@@ -6109,16 +6093,7 @@ ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(
     const SegcoreConfig& segcore_config,
     int64_t segment_id,
     bool is_sorted_by_pk)
-    : segcore_config_(segcore_config),
-      mmap_descriptor_(storage::MmapManager::GetInstance()
-                           .GetMmapChunkManager()
-                           ->Register()),
-      id_(segment_id),
-      primary_key_field_id_(
-          schema->get_primary_field_id().value_or(FieldId(-1))),
-      primary_key_type_(schema->get_primary_field_type()),
-      is_sorted_by_pk_(is_sorted_by_pk),
-      // Every branch reports a row's matches in input order; DeletedRecord
+    :  // Every branch reports a row's matches in input order; DeletedRecord
       // relies on it.
       deleted_record_(std::make_shared<DeletedRecord<true>>(
           nullptr,
@@ -6187,7 +6162,16 @@ ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(
                       callback);
               }
           },
-          segment_id)) {
+          segment_id)),
+      mmap_descriptor_(storage::MmapManager::GetInstance()
+                           .GetMmapChunkManager()
+                           ->Register()),
+      id_(segment_id),
+      primary_key_field_id_(
+          schema->get_primary_field_id().value_or(FieldId(-1))),
+      primary_key_type_(schema->get_primary_field_type()),
+      segcore_config_(segcore_config),
+      is_sorted_by_pk_(is_sorted_by_pk) {
     if (schema->index_meta() != index_meta) {
         schema = schema->WithIndexMeta(index_meta);
     }
